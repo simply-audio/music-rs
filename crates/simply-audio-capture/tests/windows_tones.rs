@@ -6,8 +6,13 @@
 //! with `SIMPLY_AUDIO_TONE_HZ` set), captures, and checks by spectrum which
 //! tones arrived: an app tap must hear its app and not the other, per-app
 //! channels must keep the two apart, a tap of the default output must hear
-//! both, and with nothing playing a device tap must still deliver frames,
-//! as digital silence.
+//! both and never a tone this process (or a child of it) plays, and with
+//! nothing playing a device tap must still deliver frames, as digital
+//! silence.
+//!
+//! The tap of the default output leaves this process's tree out, so the
+//! tones it should hear are played *apart*: by a launcher child that starts
+//! the tone and exits, leaving the tone with no parent in this tree.
 //!
 //! Ignored by default (they open real devices); on Windows:
 //!
@@ -35,6 +40,7 @@ const SETTLE: Duration = Duration::from_millis(800);
 const JUDGED: Duration = Duration::from_millis(1500);
 
 const TONE_ENV: &str = "SIMPLY_AUDIO_TONE_HZ";
+const LAUNCH_ENV: &str = "SIMPLY_AUDIO_TONE_LAUNCH";
 
 /// The tests play into one default output, so they take turns.
 fn one_at_a_time() -> MutexGuard<'static, ()> {
@@ -52,7 +58,28 @@ fn tone_child() {
     play_forever(hz);
 }
 
+/// This binary as a launcher: starts a tone child playing
+/// `SIMPLY_AUDIO_TONE_LAUNCH`, prints its pid and returns, so the tone
+/// outlives its parent. Run only by [`Tone::play_apart`].
+#[test]
+#[ignore = "a helper the tone tests run as a child process"]
+fn tone_launcher() {
+    let Ok(hz) = std::env::var(LAUNCH_ENV) else { return };
+    let tone = Tone::play(hz.parse().expect("a frequency"));
+    println!("tone pid {}", tone.pid());
+    std::mem::forget(tone);
+}
+
 fn play_forever(hz: f64) -> ! {
+    let _stream = tone_stream(hz);
+    loop {
+        std::thread::sleep(Duration::from_secs(1));
+    }
+}
+
+/// A stream playing `hz` on the default output from this process, until
+/// dropped.
+fn tone_stream(hz: f64) -> cpal::Stream {
     use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
     let device = cpal::default_host().default_output_device().expect("a default output");
     let config = device.default_output_config().expect("an output config");
@@ -76,17 +103,19 @@ fn play_forever(hz: f64) -> ! {
         )
         .expect("an output stream");
     stream.play().expect("the stream plays");
-    loop {
-        std::thread::sleep(Duration::from_secs(1));
-    }
+    stream
 }
 
-/// A child process playing one tone; killed when dropped.
-struct Tone {
-    child: Child,
+/// A process playing one tone; killed when dropped.
+enum Tone {
+    /// A child of this process.
+    Child(Child),
+    /// A process outside this process's tree, by pid.
+    Apart(u32),
 }
 
 impl Tone {
+    /// A tone played by a child of this process.
     fn play(hz: f64) -> Tone {
         let exe = std::env::current_exe().expect("this test binary");
         let child = Command::new(exe)
@@ -94,20 +123,63 @@ impl Tone {
             .env(TONE_ENV, hz.to_string())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
+            .stderr(Stdio::null())
             .spawn()
             .expect("the tone child starts");
-        Tone { child }
+        Tone::Child(child)
+    }
+
+    /// A tone played outside this process's tree: started by a launcher
+    /// child that exits at once.
+    fn play_apart(hz: f64) -> Tone {
+        use std::io::BufRead;
+        let exe = std::env::current_exe().expect("this test binary");
+        let mut launcher = Command::new(exe)
+            .args(["tone_launcher", "--exact", "--ignored", "--nocapture"])
+            .env(LAUNCH_ENV, hz.to_string())
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("the launcher starts");
+        // Read up to the pid, not to the end: the tone may hold the pipe
+        // open as long as it lives.
+        let out = launcher.stdout.take().expect("the launcher's stdout");
+        let mut said = Vec::new();
+        let pid = std::io::BufReader::new(out).lines().map_while(Result::ok).find_map(|l| {
+            let pid = l.split("tone pid ").nth(1).map(|p| {
+                p.chars().take_while(char::is_ascii_digit).collect::<String>().parse::<u32>()
+            });
+            said.push(l);
+            pid.and_then(Result::ok)
+        });
+        let _ = launcher.wait();
+        Tone::Apart(pid.unwrap_or_else(|| panic!("the launcher names its tone: {said:?}")))
     }
 
     fn pid(&self) -> i32 {
-        self.child.id() as i32
+        match self {
+            Tone::Child(c) => c.id() as i32,
+            Tone::Apart(pid) => *pid as i32,
+        }
     }
 }
 
 impl Drop for Tone {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        match self {
+            Tone::Child(c) => {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+            Tone::Apart(pid) => {
+                let _ = Command::new("taskkill")
+                    .args(["/F", "/PID", &pid.to_string()])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
+        }
     }
 }
 
@@ -260,7 +332,7 @@ fn per_app_channels_keep_the_apps_apart() {
 #[ignore = "opens real WASAPI devices: run on Windows with --ignored"]
 fn a_tap_of_the_default_output_hears_both() {
     let _turn = one_at_a_time();
-    let (_a, _b) = (Tone::play(A_HZ), Tone::play(B_HZ));
+    let (_a, _b) = (Tone::play_apart(A_HZ), Tone::play_apart(B_HZ));
     let heard = Heard::default();
     let capture = simply_audio_capture::start(&Source::Tap(String::new()), RATE, 2, heard.sink(2))
         .expect("the default output tap starts");
@@ -272,20 +344,49 @@ fn a_tap_of_the_default_output_hears_both() {
 
 #[test]
 #[ignore = "opens real WASAPI devices: run on Windows with --ignored"]
+fn a_tap_of_the_default_output_leaves_this_process_out() {
+    let _turn = one_at_a_time();
+    // B plays apart, so the tap is heard to work; A is played by this
+    // process, then by a child of it: both in the tree the tap leaves out.
+    let _b = Tone::play_apart(B_HZ);
+    let tap = Source::Tap(String::new());
+    for what in ["this process", "a child of this process"] {
+        let (_stream, _child) = match what {
+            "this process" => (Some(tone_stream(A_HZ)), None),
+            _ => (None, Some(Tone::play(A_HZ))),
+        };
+        let heard = Heard::default();
+        let capture = simply_audio_capture::start(&tap, RATE, 2, heard.sink(2))
+            .expect("the default output tap starts");
+        let x = listen(&heard);
+        let say = format!("default output tap, A played by {what}");
+        assert_hears(&x, &say, false, true);
+        assert_eq!(capture.error(), None);
+    }
+}
+
+/// Both device taps, the default output's (process loopback, which hands
+/// out nothing while nothing plays: the tap makes the silence) and the
+/// same output by name (endpoint loopback, kept going by a silent stream).
+#[test]
+#[ignore = "opens real WASAPI devices: run on Windows with --ignored"]
 fn a_device_tap_delivers_silence_while_nothing_plays() {
     let _turn = one_at_a_time();
     let devices = simply_audio_capture::list_devices();
     println!("devices: {devices:?}");
-    let source = simply_audio_capture::resolve(&devices, "").expect("a default output");
-    let heard = Heard::default();
-    let capture =
-        simply_audio_capture::start(&source, RATE, 2, heard.sink(2)).expect("the device tap");
-    let x = listen(&heard);
-    let peak = x.iter().fold(0.0f32, |m, v| m.max(v.abs()));
-    println!("{}: {} frames of nothing, peak {peak}", capture.device(), x.len());
-    assert!(x.len() as f64 > RATE as f64 * JUDGED.as_secs_f64() * 0.5, "{} frames", x.len());
-    assert!(peak < 1e-4, "peak {peak}");
-    assert_eq!(capture.error(), None);
+    let named = simply_audio_capture::resolve(&devices, "").expect("a default output");
+    for source in [Source::Tap(String::new()), named] {
+        let heard = Heard::default();
+        let capture =
+            simply_audio_capture::start(&source, RATE, 2, heard.sink(2)).expect("the device tap");
+        let x = listen(&heard);
+        let peak = x.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        println!("{source:?} ({}): {} frames of nothing, peak {peak}", capture.device(), x.len());
+        let enough = RATE as f64 * JUDGED.as_secs_f64() * 0.5;
+        assert!(x.len() as f64 > enough, "{source:?}: {} frames", x.len());
+        assert!(peak < 1e-4, "{source:?}: peak {peak}");
+        assert_eq!(capture.error(), None);
+    }
 }
 
 /// Needs no device: what Windows can't do is refused before anything opens.

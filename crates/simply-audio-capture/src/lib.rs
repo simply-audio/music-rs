@@ -82,11 +82,15 @@
 //!
 //! The same calls tap through WASAPI loopback (Windows 11, x64 and ARM64):
 //!
-//! * an output by name, or `""` for the default output, followed when it
-//!   changes, is **endpoint loopback** of that render endpoint. A silent
-//!   stream of this process's own plays into it meanwhile, so the tap
-//!   delivers (digital silence) while nothing else plays. Endpoint
-//!   loopback hears every process on the endpoint, this one included;
+//! * `""`, the default output, is **process loopback in exclude mode**
+//!   over this process's tree: what every other process plays, never what
+//!   this one (or a child it started) plays, made again when the default
+//!   output changes. While nothing plays it delivers digital silence;
+//! * an output by name is **endpoint loopback** of that render endpoint.
+//!   A silent stream of this process's own plays into it meanwhile, so the
+//!   tap delivers (digital silence) while nothing else plays. It hears
+//!   every process on the endpoint, **this one included**, even when the
+//!   name is the default output's;
 //! * [`start_app`] and [`start_app_channels`] are **process loopback**:
 //!   one client per process *tree* (a browser's audio helper comes with
 //!   the browser), wherever it plays; several apps in one [`start_app`]
@@ -144,6 +148,8 @@ mod channels;
 mod default_out;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod mix;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod quiet;
 mod resample;
 #[cfg(target_os = "macos")]
 mod tap;
@@ -436,7 +442,9 @@ where
 /// and not the speakers. On macOS this process is never tapped, so it is
 /// never muted either: what it plays on the device is still heard. An
 /// input can't be muted, so it takes only [`Mute::Unmuted`], and neither
-/// can a device tap on Windows.
+/// can a device tap on Windows. On Windows only the default output's tap
+/// (`""`) leaves this process out; a tap of an output by name hears it
+/// (see *Windows* above).
 pub fn start_with_mute<F>(
     source: &Source,
     mute: Mute,

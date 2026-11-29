@@ -1,6 +1,6 @@
-//! App taps on Windows: process loopback, one client per process tree,
-//! under the same followers as macOS ([`Follow`], [`Split`]) through a
-//! [`Backend`] that reads the audio sessions.
+//! App taps on Windows: process loopback (include mode), one client per
+//! process tree, under the same followers as macOS ([`Follow`], [`Split`])
+//! through a [`Backend`] that reads the audio sessions.
 //!
 //! A process is an audio client while it has a session on a render
 //! endpoint; it plays while one of its sessions is active. A tap of a
@@ -20,8 +20,8 @@ use windows::Win32::Media::Audio::{
     ActivateAudioInterfaceAsync, AudioSessionStateActive, AudioSessionStateExpired,
     DEVICE_STATE_ACTIVE, IActivateAudioInterfaceAsyncOperation,
     IActivateAudioInterfaceCompletionHandler, IActivateAudioInterfaceCompletionHandler_Impl,
-    IAudioClient, IAudioSessionControl2, IAudioSessionManager2,
-    PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE, VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
+    IAudioClient, IAudioSessionControl2, IAudioSessionManager2, PROCESS_LOOPBACK_MODE,
+    PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE, VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
     eRender,
 };
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
@@ -52,7 +52,7 @@ pub(crate) const NO_MUTE: &str = "a muted app tap is not possible on Windows: mu
 app's audio session silences what is tapped of it too; tap it unmuted";
 /// Why a muted device tap is refused on Windows.
 pub(crate) const NO_DEVICE_MUTE: &str = "a muted device tap is not possible on Windows: \
-endpoint loopback has no mute; tap it unmuted";
+loopback has no mute; tap it unmuted";
 /// Why an "everything except" tap is refused on Windows.
 pub(crate) const NO_ALL_EXCEPT: &str = "tapping every app except some is not possible on \
 Windows: tap the apps by name, or tap the output they play into";
@@ -176,15 +176,23 @@ impl IActivateAudioInterfaceCompletionHandler_Impl for Activated_Impl {
     }
 }
 
-/// A process-loopback client of `pid`'s process tree, not yet initialized.
-pub(crate) unsafe fn activate(pid: u32) -> Result<IAudioClient, Error> {
-    let what = format!("tapping pid {pid}");
+/// A process-loopback client of `pid`'s process tree, or (in exclude
+/// mode) of every process but that tree, not yet initialized.
+pub(crate) unsafe fn activate(
+    pid: u32,
+    mode: PROCESS_LOOPBACK_MODE,
+) -> Result<IAudioClient, Error> {
+    let what = if mode == PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE {
+        format!("tapping every process but pid {pid}'s tree")
+    } else {
+        format!("tapping pid {pid}")
+    };
     let params = AUDIOCLIENT_ACTIVATION_PARAMS {
         ActivationType: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
         Anonymous: AUDIOCLIENT_ACTIVATION_PARAMS_0 {
             ProcessLoopbackParams: AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS {
                 TargetProcessId: pid,
-                ProcessLoopbackMode: PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE,
+                ProcessLoopbackMode: mode,
             },
         },
     };

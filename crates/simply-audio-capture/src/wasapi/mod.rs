@@ -1,6 +1,8 @@
 //! The Windows taps, through WASAPI loopback: what an output plays
-//! (endpoint loopback, [`endpoints`]) and what an application plays
-//! (process loopback, [`sessions`]).
+//! (endpoint loopback, [`endpoints`]), what every process but this one
+//! plays (process loopback in exclude mode: the default output's tap,
+//! [`endpoints`]) and what an application plays (process loopback in
+//! include mode, [`sessions`]).
 //!
 //! Both read an `IAudioClient` in loopback mode on a thread of their own
 //! ([`Stream`]), asked for 32-bit float at the width and rate the caller
@@ -27,7 +29,9 @@ use windows::Win32::Media::Audio::{
     AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_E_DEVICE_INVALIDATED, AUDCLNT_SHAREMODE_SHARED,
     AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
     AUDCLNT_STREAMFLAGS_LOOPBACK, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, IAudioCaptureClient,
-    IAudioClient, IAudioRenderClient, IMMDevice, WAVEFORMATEX, WAVEFORMATEXTENSIBLE,
+    IAudioClient, IAudioRenderClient, IMMDevice, PROCESS_LOOPBACK_MODE,
+    PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
+    PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE, WAVEFORMATEX, WAVEFORMATEXTENSIBLE,
     WAVEFORMATEXTENSIBLE_0,
 };
 use windows::Win32::Media::KernelStreaming::WAVE_FORMAT_EXTENSIBLE;
@@ -35,10 +39,12 @@ use windows::Win32::Media::Multimedia::{KSDATAFORMAT_SUBTYPE_IEEE_FLOAT, WAVE_FO
 use windows::Win32::System::Com::{
     CLSCTX_ALL, COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree,
 };
+use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 
 use crate::apps::{STALL, Stall};
 use crate::mix::Mix;
+use crate::quiet::Quiet;
 use crate::watch::{self, Wake};
 use crate::{Error, ErrorKind, Sink};
 
@@ -54,6 +60,10 @@ const PROCESS_BUFFER_HNS: i64 = 200_000; // 20 ms
 /// How long the reading thread waits for the engine's event before it
 /// looks anyway (an event not signalled must not stop the reading).
 const WAIT_MS: u32 = 10;
+/// A loopback client's stream flags, and the engine's conversion to the
+/// format asked for.
+const LOOPBACK: u32 = AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK;
+const CONVERT: u32 = AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
 /// Silent frames handed on per sink call when a buffer is flagged silent.
 const ZERO_FRAMES: usize = 1024;
 
@@ -88,6 +98,10 @@ pub(crate) enum Kind {
     Endpoint(String),
     /// What a process tree (by its root's pid) plays, wherever it plays.
     Process(u32),
+    /// What every process but `pid`'s tree plays: the default output's
+    /// tap, `endpoint` (by id) the output it stands for, whose rate is the
+    /// one reported. Silence is made while nothing plays ([`Quiet`]).
+    Exclude { pid: u32, endpoint: String },
 }
 
 /// What a stream's thread tells its owner.
@@ -200,6 +214,8 @@ struct Opened {
     capture: IAudioCaptureClient,
     event: Event,
     keepalive: Option<Keepalive>,
+    /// Whether silence is made while the client hands out nothing.
+    quiet: bool,
     device_rate: u32,
 }
 
@@ -207,8 +223,6 @@ impl Opened {
     unsafe fn open(kind: &Kind, rate: u32, channels: usize) -> Result<Opened, Error> {
         let format = float_format(rate, channels);
         let fmt = &format.Format as *const WAVEFORMATEX;
-        let convert = AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
-        let loopback = AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK;
         unsafe {
             let event =
                 Event(CreateEventW(None, false, false, None).map_err(|e| fail("an event", e))?);
@@ -222,7 +236,7 @@ impl Opened {
                     client
                         .Initialize(
                             AUDCLNT_SHAREMODE_SHARED,
-                            loopback | convert,
+                            LOOPBACK | CONVERT,
                             BUFFER_HNS,
                             0,
                             fmt,
@@ -232,39 +246,23 @@ impl Opened {
                     // Endpoint loopback delivers nothing while nothing
                     // plays: a silent stream of our own keeps it going.
                     let keepalive = Keepalive::start(&device)?;
-                    Opened::finish(client, event, Some(keepalive), device_rate)
+                    Opened::finish(client, event, Some(keepalive), false, device_rate)
                 }
                 Kind::Process(pid) => {
-                    // The client takes the format it is given (it has no
-                    // mix format: GetMixFormat says E_NOTIMPL). Asked as is
-                    // first, then converted by the engine, on a new client
-                    // (one whose Initialize failed is not reused).
-                    let client = sessions::activate(*pid)?;
-                    let client = match client.Initialize(
-                        AUDCLNT_SHAREMODE_SHARED,
-                        loopback,
-                        PROCESS_BUFFER_HNS,
-                        0,
-                        fmt,
-                        None,
-                    ) {
-                        Ok(()) => client,
-                        Err(_) => {
-                            let client = sessions::activate(*pid)?;
-                            client
-                                .Initialize(
-                                    AUDCLNT_SHAREMODE_SHARED,
-                                    loopback | convert,
-                                    PROCESS_BUFFER_HNS,
-                                    0,
-                                    fmt,
-                                    None,
-                                )
-                                .map_err(|e| fail(&format!("starting loopback of pid {pid}"), e))?;
-                            client
-                        }
-                    };
-                    Opened::finish(client, event, None, rate)
+                    let mode = PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE;
+                    let client = process_client(*pid, mode, fmt)?;
+                    Opened::finish(client, event, None, false, rate)
+                }
+                Kind::Exclude { pid, endpoint } => {
+                    let device = endpoints::device(endpoint)?;
+                    let output: IAudioClient = device
+                        .Activate(CLSCTX_ALL, None)
+                        .map_err(|e| fail("opening the default output", e))?;
+                    let device_rate = mix_rate(&output)?;
+                    drop(output);
+                    let mode = PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE;
+                    let client = process_client(*pid, mode, fmt)?;
+                    Opened::finish(client, event, None, true, device_rate)
                 }
             }
         }
@@ -274,6 +272,7 @@ impl Opened {
         client: IAudioClient,
         event: Event,
         keepalive: Option<Keepalive>,
+        quiet: bool,
         device_rate: u32,
     ) -> Result<Opened, Error> {
         unsafe {
@@ -281,12 +280,13 @@ impl Opened {
             let capture: IAudioCaptureClient =
                 client.GetService().map_err(|e| fail("the loopback capture client", e))?;
             client.Start().map_err(|e| fail("starting the loopback stream", e))?;
-            Ok(Opened { client, capture, event, keepalive, device_rate })
+            Ok(Opened { client, capture, event, keepalive, quiet, device_rate })
         }
     }
 
     /// Read every buffer into `push` until `stop`; the first failure ends
-    /// it. Buffers flagged silent are handed on as zeros, never read.
+    /// it. Buffers flagged silent are handed on as zeros, never read; with
+    /// `quiet`, so is the time nothing was handed out ([`Quiet`]).
     unsafe fn pump(
         &self,
         channels: usize,
@@ -297,6 +297,7 @@ impl Opened {
     ) -> Result<(), Error> {
         let zeros = vec![0.0f32; ZERO_FRAMES * channels];
         let frame_ns = 1e9 / rate as f64;
+        let mut quiet = self.quiet.then(|| Quiet::new(rate, Instant::now()));
         let result = loop {
             if stop.load(Ordering::Acquire) {
                 break Ok(());
@@ -308,8 +309,22 @@ impl Opened {
                 {
                     break Err(fail("the loopback keepalive", e));
                 }
-                if let Err(e) = self.drain(channels, frame_ns, &zeros, state, push) {
-                    break Err(fail("reading the loopback stream", e));
+                let delivered = match self.drain(channels, frame_ns, &zeros, state, push) {
+                    Ok(d) => d,
+                    Err(e) => break Err(fail("reading the loopback stream", e)),
+                };
+                if let Some(q) = &mut quiet {
+                    let now = Instant::now();
+                    if delivered {
+                        q.heard(now);
+                    } else {
+                        let frames = q.owed(now);
+                        if frames > 0 {
+                            let ns = host_ns().saturating_sub((frames as f64 * frame_ns) as u64);
+                            zeros_into(push, &zeros, frames * channels, channels, ns, frame_ns);
+                            state.packets.fetch_add(1, Ordering::AcqRel);
+                        }
+                    }
                 }
             }
         };
@@ -329,9 +344,11 @@ impl Opened {
         zeros: &[f32],
         state: &State,
         push: &mut Push,
-    ) -> windows::core::Result<()> {
+    ) -> windows::core::Result<bool> {
+        let mut delivered = false;
         unsafe {
             while self.capture.GetNextPacketSize()? > 0 {
+                delivered = true;
                 let mut data: *mut u8 = std::ptr::null_mut();
                 let (mut frames, mut flags, mut qpc) = (0u32, 0u32, 0u64);
                 self.capture.GetBuffer(&mut data, &mut frames, &mut flags, None, Some(&mut qpc))?;
@@ -339,17 +356,7 @@ impl Opened {
                 let ns = qpc.saturating_mul(100);
                 let len = frames as usize * channels;
                 if flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0 || data.is_null() {
-                    let mut done = 0;
-                    while done < len {
-                        let n = (len - done).min(zeros.len());
-                        let at = if ns == 0 {
-                            0
-                        } else {
-                            ns + ((done / channels) as f64 * frame_ns) as u64
-                        };
-                        push(&zeros[..n], at);
-                        done += n;
-                    }
+                    zeros_into(push, zeros, len, channels, ns, frame_ns);
                 } else {
                     // SAFETY: the engine hands `frames` frames of the float
                     // format asked for, valid until ReleaseBuffer.
@@ -359,7 +366,59 @@ impl Opened {
                 state.packets.fetch_add(1, Ordering::AcqRel);
             }
         }
-        Ok(())
+        Ok(delivered)
+    }
+}
+
+/// `len` samples of silence into `push`, in slices of `zeros`, the first
+/// frame at host time `ns` (0 = unknown, and stays so).
+fn zeros_into(push: &mut Push, zeros: &[f32], len: usize, channels: usize, ns: u64, frame_ns: f64) {
+    let mut done = 0;
+    while done < len {
+        let n = (len - done).min(zeros.len());
+        let at = if ns == 0 { 0 } else { ns + ((done / channels) as f64 * frame_ns) as u64 };
+        push(&zeros[..n], at);
+        done += n;
+    }
+}
+
+/// The host clock now, in nanoseconds: `QueryPerformanceCounter`, the
+/// clock the engine stamps its buffers with. 0 if it can't be read.
+fn host_ns() -> u64 {
+    let (mut count, mut freq) = (0i64, 0i64);
+    // SAFETY: both write one i64 each.
+    unsafe {
+        if QueryPerformanceCounter(&mut count).is_err()
+            || QueryPerformanceFrequency(&mut freq).is_err()
+            || freq <= 0
+        {
+            return 0;
+        }
+    }
+    (count as u128 * 1_000_000_000 / freq as u128) as u64
+}
+
+/// A process-loopback client of `pid`'s tree in `mode`, initialized for
+/// the float format `fmt`. The client takes the format it is given (it has
+/// no mix format: GetMixFormat says E_NOTIMPL). Asked as is first, then
+/// converted by the engine, on a new client (one whose Initialize failed
+/// is not reused).
+unsafe fn process_client(
+    pid: u32,
+    mode: PROCESS_LOOPBACK_MODE,
+    fmt: *const WAVEFORMATEX,
+) -> Result<IAudioClient, Error> {
+    unsafe {
+        let client = sessions::activate(pid, mode)?;
+        let shared = AUDCLNT_SHAREMODE_SHARED;
+        if client.Initialize(shared, LOOPBACK, PROCESS_BUFFER_HNS, 0, fmt, None).is_ok() {
+            return Ok(client);
+        }
+        let client = sessions::activate(pid, mode)?;
+        client
+            .Initialize(shared, LOOPBACK | CONVERT, PROCESS_BUFFER_HNS, 0, fmt, None)
+            .map_err(|e| fail(&format!("starting loopback of pid {pid}"), e))?;
+        Ok(client)
     }
 }
 

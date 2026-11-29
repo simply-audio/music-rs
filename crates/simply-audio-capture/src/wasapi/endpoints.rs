@@ -1,5 +1,8 @@
-//! Device taps on Windows: endpoint loopback of a render endpoint by name,
-//! or of the default output, followed when it changes.
+//! Device taps on Windows. An output by name is endpoint loopback of that
+//! render endpoint: it hears every process playing there, this one
+//! included. The default output is process loopback in exclude mode over
+//! this process's tree: every other process's audio, never this one's,
+//! remade when the default output changes.
 
 use std::sync::{Arc, Mutex};
 
@@ -104,7 +107,8 @@ pub(crate) fn list_devices() -> Vec<Device> {
         .collect()
 }
 
-/// A tap of one output, by name.
+/// A tap of one output, by name: endpoint loopback, so it hears this
+/// process too.
 pub(crate) struct OutputTap {
     pub device: String,
     /// The rate the output's engine runs at (the frames arrive at the rate
@@ -140,7 +144,8 @@ impl OutputTap {
     }
 }
 
-/// The real [`Outputs`]: endpoint taps of whatever the default output is.
+/// The real [`Outputs`]: taps of every process but this one's tree, made
+/// for whatever the default output is, and made again when it changes.
 /// Endpoint ids are strings; [`Outputs`] knows them by their index here.
 struct Defaults {
     rate: u32,
@@ -179,7 +184,8 @@ impl Outputs for Defaults {
             let e = Error::new(ErrorKind::NotFound, "the default output device went away");
             return Err((e, sink));
         };
-        let (tap, rate) = Tap::open(vec![Kind::Endpoint(id)], self.rate, self.channels, sink)?;
+        let kind = Kind::Exclude { pid: std::process::id(), endpoint: id };
+        let (tap, rate) = Tap::open(vec![kind], self.rate, self.channels, sink)?;
         Ok((tap, name, rate))
     }
 
@@ -188,11 +194,13 @@ impl Outputs for Defaults {
     }
 
     fn health(&mut self, tap: &Tap) -> Option<String> {
+        // Silence is made while nothing plays, so it always delivers.
         tap.health(true)
     }
 }
 
-/// A running tap of the default output that follows it to a new device.
+/// A running tap of the default output that follows it to a new device,
+/// leaving this process out.
 pub(crate) struct DefaultTap {
     now: Arc<Mutex<Now>>,
     _ticker: Ticker,
