@@ -3,6 +3,20 @@
 What got added, per landing — dated with a clock and the jj change id. The entry
 format is stated once in AGENTS.md §2.
 
+## 1.4.1 — 2026-11-29
+
+#### On Windows, a tap of the default output leaves you out · 2026-11-29 13:41 · wupmypsz
+
+- **Tapping the default output on Windows no longer records the program
+  doing the tapping.** `Source::Tap("")` hears every other process playing
+  and never this one, or a child process it started, so a program that taps
+  the speakers and plays back through them doesn't hear its own playback
+  coming round again. It still moves with the default output when that
+  changes, and still delivers silence while nothing plays.
+- **A tap of an output by name is unchanged on Windows and says so:** it
+  hears everything playing on that output, this program included, even
+  when the name is the default output's. Tap `""` to leave yourself out.
+
 ## 1.4.0 — 2026-11-28
 
 #### A tap of your speakers leaves you out, and can silence what it taps · 2026-11-28 19:50 · ztnosqvr
