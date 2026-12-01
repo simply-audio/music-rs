@@ -384,7 +384,7 @@ fn zeros_into(push: &mut Push, zeros: &[f32], len: usize, channels: usize, ns: u
 
 /// The host clock now, in nanoseconds: `QueryPerformanceCounter`, the
 /// clock the engine stamps its buffers with. 0 if it can't be read.
-fn host_ns() -> u64 {
+pub(crate) fn host_ns() -> u64 {
     let (mut count, mut freq) = (0i64, 0i64);
     // SAFETY: both write one i64 each.
     unsafe {

@@ -107,6 +107,22 @@
 //! nothing there. Apps that play through ASIO or WASAPI exclusive mode
 //! bypass the engine and can't be tapped at all.
 //!
+//! # ASIO (Windows)
+//!
+//! An installed ASIO driver is an input like any other, by the name it
+//! registered: [`list_devices`] lists it with inputs, [`resolve`] reads it
+//! as one, and [`start`] opens it through the driver itself (an
+//! interface's own driver, a multi-client one another app plays into, or
+//! the loopback channels an ASIO-only interface offers). The driver runs at
+//! its own rate and buffer size, never retuned; the frames are resampled
+//! to the rate asked for. One driver is read at a time, every input of it
+//! streaming, and each capture of it takes its first channels from that
+//! one stream. A driver another app holds (one for one app at a time) is
+//! refused with [`ErrorKind::Device`], saying so. [`asio_drivers`] reads
+//! each driver's channels, rate and buffer size; [`watch_asio`] tells when
+//! a driver says one changed (its stream is then made again by itself).
+//! Off Windows there are none.
+//!
 //! # The sink
 //!
 //! `sink(frames, capture_ns)` gets interleaved `channels`-wide frames at the
@@ -140,6 +156,8 @@
 // everywhere.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod apps;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod asio;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod buffers;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -168,6 +186,7 @@ use wasapi as os;
 use resample::Resampler;
 
 pub use apps::{App, AppInfo, AppStatus, AppTap, Apps, Mute, Remade};
+pub use asio::{AsioDriver, Watch as AsioWatch};
 pub use channels::{AppChannel, AppSinks, CHANNEL_HOLD, ChannelState, ChannelsStatus};
 
 use std::fmt;
@@ -304,6 +323,16 @@ pub fn list_devices() -> Vec<Device> {
     }
     #[cfg(windows)]
     found.extend(wasapi::list_devices());
+    // An ASIO driver is an input by its name (see *ASIO* above).
+    #[cfg(windows)]
+    for name in asio_host().names() {
+        match found.iter_mut().find(|f| f.name == name) {
+            Some(f) => f.inputs = true,
+            None => {
+                found.push(Device { name, inputs: true, outputs: false, is_default_output: false })
+            }
+        }
+    }
     #[cfg(not(target_os = "macos"))]
     for d in cpal::default_host().input_devices().into_iter().flatten() {
         if let Some(name) = device_name(&d) {
@@ -319,6 +348,50 @@ pub fn list_devices() -> Vec<Device> {
         }
     }
     found
+}
+
+/// The process's one ASIO thread, which owns every driver it opens.
+#[cfg(windows)]
+fn asio_host() -> &'static asio::Host {
+    static HOST: std::sync::OnceLock<asio::Host> = std::sync::OnceLock::new();
+    HOST.get_or_init(|| asio::Host::spawn(asio::maolan::Maolan::new))
+}
+
+/// Every installed ASIO driver, each with its input channels, rate and
+/// buffer size as last read (see *ASIO* above). Reading a driver opens it
+/// once (and lets go), the first time it is listed; the one being read is
+/// said as it runs. A driver that could not be read says why
+/// ([`AsioDriver::error`]). Empty off Windows.
+pub fn asio_drivers() -> Vec<AsioDriver> {
+    #[cfg(windows)]
+    return asio_host().list();
+    #[cfg(not(windows))]
+    return Vec::new();
+}
+
+/// Is `name` an installed ASIO driver's? Opens no driver. False off
+/// Windows.
+pub fn is_asio(name: &str) -> bool {
+    #[cfg(windows)]
+    return asio_host().names().iter().any(|n| n == name);
+    #[cfg(not(windows))]
+    return {
+        let _ = name;
+        false
+    };
+}
+
+/// Call `changed` whenever an ASIO driver being read says its rate or
+/// buffer size changed (or asks to be reset), on a thread of this crate's;
+/// it must be quick. Until the watch drops. Off Windows, never.
+pub fn watch_asio(changed: Arc<dyn Fn() + Send + Sync>) -> AsioWatch {
+    #[cfg(windows)]
+    return asio_host().watch(changed);
+    #[cfg(not(windows))]
+    return {
+        drop(changed);
+        AsioWatch::none()
+    };
 }
 
 /// The rule: `""` taps the default output; a named device with inputs is
@@ -354,6 +427,9 @@ enum Running {
     /// The cpal stream lives on its own thread (a stream is not `Send` on
     /// every host); closing the channel ends it.
     Input { stop: Option<mpsc::Sender<()>>, thread: Option<JoinHandle<()>>, device_rate: u32 },
+    /// An ASIO driver's inputs, read on the ASIO thread.
+    #[cfg(windows)]
+    Asio(asio::Capture),
     #[cfg(any(target_os = "macos", windows))]
     Tap(os::OutputTap),
     /// A tap of the default output, moved to each new default.
@@ -383,6 +459,8 @@ impl Capture {
     pub fn device_rate(&self) -> u32 {
         match &self.running {
             Running::Input { device_rate, .. } => *device_rate,
+            #[cfg(windows)]
+            Running::Asio(a) => a.device_rate(),
             #[cfg(any(target_os = "macos", windows))]
             Running::Tap(t) => t.sample_rate,
             #[cfg(any(target_os = "macos", windows))]
@@ -390,8 +468,19 @@ impl Capture {
         }
     }
 
+    /// The buffer size the device runs at (frames), where it says so: an
+    /// ASIO driver's, when the capture started. `None` elsewhere.
+    pub fn frames(&self) -> Option<u32> {
+        match &self.running {
+            #[cfg(windows)]
+            Running::Asio(a) => Some(a.frames()),
+            _ => None,
+        }
+    }
+
     /// The first error the stream reported while running (device unplugged,
-    /// …), if any. For a tap: the tapped device disappeared, or the tap
+    /// …), if any. An ASIO driver's trouble (it stopped delivering, its
+    /// stream could not be made again) is said while it lasts. For a tap: the tapped device disappeared, or the tap
     /// stopped delivering audio for two seconds. It stays set, except for a
     /// tap of the default output: that one is the problem right now (the
     /// new default's tap could not be made, and is retried; the tap's
@@ -465,6 +554,17 @@ where
     let rate = rate.max(1);
     let error = Arc::new(Mutex::new(None));
     match source {
+        #[cfg(windows)]
+        Source::Input(name) if is_asio(name) => {
+            let a = asio_host().start(
+                name,
+                rate,
+                channels as usize,
+                Box::new(sink),
+                Arc::clone(&error),
+            )?;
+            Ok(Capture { source: source.clone(), error, running: Running::Asio(a) })
+        }
         Source::Input(name) => {
             let (device_rate, stop, thread) =
                 start_input(name, rate, channels, Box::new(sink), Arc::clone(&error))?;
