@@ -3,6 +3,12 @@
 What got added, per landing — dated with a clock and the jj change id. The entry
 format is stated once in AGENTS.md §2.
 
+## Unreleased
+
+#### Builds on Rust 1.95 · 2026-12-21 07:06 · nkrmvqwq
+
+The workspace now pins Rust 1.95.0 (`rust-toolchain.toml`) and declares `rust-version = "1.95"`, the same compiler as the other simply.audio repos. Nothing changes for you at runtime; building needs Rust 1.95, which rustup fetches on its own.
+
 ## 1.4.1 — 2026-11-29
 
 #### On Windows, a tap of the default output leaves you out · 2026-11-29 13:41 · wupmypsz
