@@ -7,7 +7,7 @@ version = "1.4.1"
 edition = "2024"
 license = "MIT"
 authors = ["Christophe Poucet <christophe.poucet@gmail.com>"]
-rust-version = "1.95"
+rust-version = "1.97.1"
 
 [workspace.dependencies]
 # `simply-fugue` is a pure-data contract: serde for the wire format, schemars
