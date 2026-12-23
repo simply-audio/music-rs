@@ -5,6 +5,10 @@ format is stated once in AGENTS.md §2.
 
 ## Unreleased
 
+#### Built with Rust 1.97.1 · 2026-12-23 12:53 · vnmyymns
+
+Nothing changes for you; the toolchain moves so agent-core can use current jj-lib.
+
 #### Builds on Rust 1.95 · 2026-12-21 07:06 · nkrmvqwq
 
 The workspace now pins Rust 1.95.0 (`rust-toolchain.toml`) and declares `rust-version = "1.95"`, the same compiler as the other simply.audio repos. Nothing changes for you at runtime; building needs Rust 1.95, which rustup fetches on its own.
