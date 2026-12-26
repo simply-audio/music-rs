@@ -354,7 +354,7 @@ pub fn list_devices() -> Vec<Device> {
 #[cfg(windows)]
 fn asio_host() -> &'static asio::Host {
     static HOST: std::sync::OnceLock<asio::Host> = std::sync::OnceLock::new();
-    HOST.get_or_init(|| asio::Host::spawn(asio::maolan::Maolan::new))
+    HOST.get_or_init(|| asio::Host::spawn(asio::win::Maolan::new))
 }
 
 /// Every installed ASIO driver, each with its input channels, rate and

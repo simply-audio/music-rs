@@ -16,12 +16,14 @@
 //! watches ([`Host::watch`]). A driver another app holds (a driver for one
 //! app at a time) can't be opened: the capture is refused, saying so.
 //!
-//! What talks to drivers is a [`Backend`]: maolan-asio's on Windows (in
-//! `maolan.rs`), a fake in tests. Swapping the library underneath touches
-//! only the backend.
+//! What talks to drivers is a [`Backend`]: on Windows `win.rs`, over the
+//! vendored maolan-asio (`maolan/`); a fake in tests. Swapping the library
+//! underneath touches only the backend.
 
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 pub(crate) mod maolan;
+#[cfg(windows)]
+pub(crate) mod win;
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};

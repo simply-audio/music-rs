@@ -7,8 +7,8 @@
 //! A stream borrows its driver for as long as it runs, so the open driver
 //! is boxed and its box given back only after the stream is dropped.
 
-use maolan_asio::stream::event;
-use maolan_asio::{CallbackContext, Driver, DriverInfo, Stream, StreamConfig};
+use super::maolan::stream::event;
+use super::maolan::{CallbackContext, Driver, DriverInfo, Stream, StreamConfig};
 use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage,
 };
@@ -17,7 +17,7 @@ use super::{Backend, Listed, News, OnBuffer, Opened, Planar};
 use crate::{Error, ErrorKind};
 
 pub(crate) struct Maolan {
-    com: Option<maolan_asio::com::ComGuard>,
+    com: Option<super::maolan::com::ComGuard>,
     open: Option<Open>,
 }
 
@@ -31,7 +31,7 @@ struct Open {
 impl Maolan {
     /// On the thread that will make every call: COM, single-threaded.
     pub(crate) fn new() -> Maolan {
-        let com = match maolan_asio::com::initialize() {
+        let com = match super::maolan::com::initialize() {
             Ok(g) => Some(g),
             Err(e) => {
                 eprintln!(
@@ -44,9 +44,13 @@ impl Maolan {
     }
 
     fn info(&self, name: &str) -> Result<DriverInfo, Error> {
-        maolan_asio::drivers().unwrap_or_default().into_iter().find(|d| d.name == name).ok_or_else(
-            || Error::new(ErrorKind::NotFound, format!("no ASIO driver {name:?} is installed")),
-        )
+        super::maolan::drivers()
+            .unwrap_or_default()
+            .into_iter()
+            .find(|d| d.name == name)
+            .ok_or_else(|| {
+                Error::new(ErrorKind::NotFound, format!("no ASIO driver {name:?} is installed"))
+            })
     }
 
     /// Driver `name`, opened and initialised, and what it says.
@@ -59,7 +63,7 @@ impl Maolan {
         };
         let info = self.info(name)?;
         let driver = Driver::open(&info, com).map_err(|e| refused(name, e))?;
-        let read = |what: &str, e: maolan_asio::AsioError| {
+        let read = |what: &str, e: super::maolan::AsioError| {
             Error::new(ErrorKind::Device, format!("ASIO driver {name:?}: reading its {what}: {e}"))
         };
         let (inputs, _) = driver.channels().map_err(|e| read("channels", e))?;
@@ -81,12 +85,12 @@ impl Maolan {
 }
 
 /// Why a driver wouldn't open, said so a person can act on it.
-fn refused(name: &str, e: maolan_asio::driver::OpenError) -> Error {
+fn refused(name: &str, e: super::maolan::driver::OpenError) -> Error {
     match e {
-        maolan_asio::driver::OpenError::Com(e) => {
+        super::maolan::driver::OpenError::Com(e) => {
             Error::new(ErrorKind::Device, format!("ASIO driver {name:?} can't be loaded: {e}"))
         }
-        maolan_asio::driver::OpenError::Init(_) => Error::new(
+        super::maolan::driver::OpenError::Init(_) => Error::new(
             ErrorKind::Device,
             format!(
                 "ASIO driver {name:?} can't be opened: another app may be using it (a driver for one app at a time), \
@@ -98,7 +102,7 @@ fn refused(name: &str, e: maolan_asio::driver::OpenError) -> Error {
 
 impl Backend for Maolan {
     fn drivers(&mut self) -> Vec<Listed> {
-        maolan_asio::drivers()
+        super::maolan::drivers()
             .unwrap_or_default()
             .into_iter()
             .map(|d| Listed { id: format!("{{{}}}", d.clsid), name: d.name })
