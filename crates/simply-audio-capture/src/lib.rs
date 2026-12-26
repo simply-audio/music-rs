@@ -13,8 +13,9 @@
 //! * `""` is the current default output, tapped, and **followed**: when the
 //!   Mac's default output changes mid-tap the tap moves to the new device
 //!   (a clean restart, the same sink) and the stream carries on.
-//!   [`resolve`] names the default it finds, which is a tap of that one
-//!   device; pass `Source::Tap("")` to [`start`] to follow the default.
+//!   [`resolve`] gives `Source::Tap("")` for it, never the default's
+//!   name: a tap of an output by its name is another thing (on Windows,
+//!   endpoint loopback, which hears this process too).
 //!
 //! Either way the device runs at its own rate (nothing on the machine is
 //! retuned) and the frames are resampled to the rate asked for, if it
@@ -394,14 +395,14 @@ pub fn watch_asio(changed: Arc<dyn Fn() + Send + Sync>) -> AsioWatch {
     };
 }
 
-/// The rule: `""` taps the default output; a named device with inputs is
-/// read as an input; an output-only one is tapped. Names match exactly.
+/// The rule: `""` taps the default output, followed as it changes
+/// (`Source::Tap("")`, never the default's name: on Windows a tap of an
+/// output by its name is endpoint loopback, which hears this process
+/// too); a named device with inputs is read as an input; an output-only
+/// one is tapped. Names match exactly.
 pub fn resolve(devices: &[Device], wanted: &str) -> Result<Source, Error> {
     if wanted.is_empty() {
-        return match devices.iter().find(|d| d.is_default_output) {
-            Some(d) => Ok(Source::Tap(d.name.clone())),
-            None => Err(Error::new(ErrorKind::NotFound, "there is no default output device")),
-        };
+        return Ok(Source::Tap(String::new()));
     }
     match devices.iter().find(|d| d.name == wanted) {
         Some(d) if d.inputs => Ok(Source::Input(d.name.clone())),
@@ -1036,7 +1037,7 @@ mod tests {
         ];
         devices[3].is_default_output = true;
         let path = |n| resolve(&devices, n).unwrap();
-        assert_eq!(path(""), Source::Tap("MacBook Pro Speakers".into()));
+        assert_eq!(path(""), Source::Tap(String::new()), "the default, followed, not its name");
         assert_eq!(path("BlackHole 2ch"), Source::Input("BlackHole 2ch".into()));
         assert_eq!(path("Scarlett 4i4 USB"), Source::Input("Scarlett 4i4 USB".into()));
         assert_eq!(path("MacBook Pro Microphone"), Source::Input("MacBook Pro Microphone".into()));
@@ -1046,7 +1047,7 @@ mod tests {
         assert_eq!(err.kind(), ErrorKind::NotFound);
         assert!(err.to_string().contains("MacBook Pro Speakers"), "{err}");
         devices[3].is_default_output = false;
-        assert_eq!(resolve(&devices, "").unwrap_err().kind(), ErrorKind::NotFound);
+        assert_eq!(resolve(&devices, "").unwrap(), Source::Tap(String::new()), "listed or not");
     }
 
     #[test]

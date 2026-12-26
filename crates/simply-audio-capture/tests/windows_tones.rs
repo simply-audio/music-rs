@@ -374,7 +374,8 @@ fn a_device_tap_delivers_silence_while_nothing_plays() {
     let _turn = one_at_a_time();
     let devices = simply_audio_capture::list_devices();
     println!("devices: {devices:?}");
-    let named = simply_audio_capture::resolve(&devices, "").expect("a default output");
+    let default = devices.iter().find(|d| d.is_default_output).expect("a default output");
+    let named = Source::Tap(default.name.clone());
     for source in [Source::Tap(String::new()), named] {
         let heard = Heard::default();
         let capture =
