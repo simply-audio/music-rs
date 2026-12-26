@@ -5,6 +5,38 @@ format is stated once in AGENTS.md §2.
 
 ## Unreleased
 
+## 1.5.0 — 2026-12-26
+
+#### ASIO drivers are inputs on Windows · 2026-12-26 15:54 · splqkkzm
+
+- **An installed ASIO driver is an input like any other, by its name.**
+  `list_devices` lists it, `start(Source::Input(name))` reads its first
+  channels through the driver itself, at the driver's own rate and buffer
+  size (never retuned, so another app on a multi-client driver hears no
+  change), resampled to the rate asked for. Two captures of one driver
+  share its one stream. A driver another app holds is refused, saying so.
+- **New:** `asio_drivers()` (each driver's channels, rate, buffer size and
+  class id), `is_asio(name)`, `watch_asio(changed)` (a driver's new rate or
+  buffer size; its stream is remade by itself) and `Capture::frames()`.
+- The drivers are reached through their COM objects, with no Steinberg SDK
+  built in: maolan-asio 0.0.1 (BSD 2-Clause) is vendored into the crate,
+  its licence beside it in `src/asio/maolan/LICENSE`, which a binary built
+  with it must reproduce in its documentation. Fixed there: a driver now
+  keeps a callback table that outlives the stream, is given a window at
+  `init`, is asked for its interface by its own class id first, and only
+  drivers of the process's own bitness are listed.
+- ASIO is a trademark of Steinberg Media Technologies GmbH, registered in
+  Europe and other countries.
+
+#### `resolve` gives the default output as a followed tap · 2026-12-26 15:54 · xxoulxmm
+
+- **`resolve(devices, "")` is `Source::Tap("")`**, the default output
+  followed as it changes, on every platform; it used to name the default
+  it found. On Windows a tap of an output by its name is endpoint loopback,
+  which hears this program too, so a caller tapping the default through
+  `resolve` heard itself. It no longer fails when no default output is
+  listed; `start` says so instead.
+
 #### Built with Rust 1.97.1 · 2026-12-23 12:53 · vnmyymns
 
 Nothing changes for you; the toolchain moves so agent-core can use current jj-lib.
