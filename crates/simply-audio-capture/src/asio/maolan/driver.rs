@@ -142,20 +142,21 @@ pub struct BufferSizes {
     pub max: i32,
     /// Driver-preferred buffer size in samples.
     pub preferred: i32,
-    /// Buffer granularity: 0 means power-of-two sizes only, -1 means
-    /// continuous between `min` and `max`, otherwise the step size.
+    /// Buffer granularity, as the ASIO ABI defines it: -1 means
+    /// power-of-two sizes between `min` and `max`, 0 means one size only
+    /// (`min` = `max`), otherwise the step size from `min`.
     pub granularity: i32,
 }
 
 impl BufferSizes {
-    /// Whether any size between `min` and `max` is valid.
-    pub fn is_continuous(self) -> bool {
-        self.granularity == -1
+    /// Whether only one size is valid.
+    pub fn is_fixed(self) -> bool {
+        self.granularity == 0
     }
 
     /// Whether only power-of-two sizes are valid.
     pub fn is_power_of_two_only(self) -> bool {
-        self.granularity == 0
+        self.granularity == -1
     }
 }
 
@@ -237,13 +238,12 @@ impl Driver {
     /// `guard` must be a live `ComGuard` (see the `com` module) for the
     /// current thread; the returned driver borrows the thread's apartment.
     ///
-    /// Initialization passes a null window handle; some drivers require a
-    /// valid HWND (see the design plan) — this is revisited when such a
-    /// driver is tested.
+    /// `window` is given to the driver's `init` (see [`Driver::init`]).
     #[cfg(windows)]
     pub fn open(
         info: &crate::asio::maolan::registry::DriverInfo,
         guard: &crate::asio::maolan::com::ComGuard,
+        window: *mut c_void,
     ) -> Result<Self, OpenError> {
         let _ = guard;
         let owned = crate::asio::maolan::com::create_driver(info).map_err(OpenError::Com)?;
@@ -252,7 +252,7 @@ impl Driver {
         // which covers the returned driver.
         let this = unsafe { owned.as_asio() } as *const Iasio as *mut Iasio;
         let mut driver = Self::new(this, Some(owned));
-        driver.init().map_err(OpenError::Init)?;
+        driver.init(window).map_err(OpenError::Init)?;
         Ok(driver)
     }
 
@@ -285,15 +285,18 @@ impl Driver {
         self.this
     }
 
-    /// Initialize the driver with a null system handle.
+    /// Initialize the driver with the host's window handle, `window` (on
+    /// Windows an `HWND`; null is allowed by the ABI, but some drivers
+    /// need a window, and a message-only one made on the driver's thread
+    /// does). The window must outlive the driver.
     ///
     /// `init` returns an `ASIOBool`, unlike the other calls: [`ASIO_TRUE`]
     /// means success. On failure, [`Driver::error_message`] usually
     /// carries a human-readable reason.
-    pub fn init(&mut self) -> Result<(), AsioError> {
-        // SAFETY: `this` is live; a null sysHandle is accepted by the ABI
-        // (drivers that need a window are handled separately).
-        let ok = unsafe { (self.vtbl().init)(self.this(), core::ptr::null_mut()) };
+    pub fn init(&mut self, window: *mut c_void) -> Result<(), AsioError> {
+        // SAFETY: `this` is live; the sysHandle is the caller's window
+        // (or null, which the ABI accepts).
+        let ok = unsafe { (self.vtbl().init)(self.this(), window) };
         if ok == ASIO_TRUE { Ok(()) } else { Err(AsioError::InitFailed) }
     }
 
@@ -426,7 +429,7 @@ impl Driver {
     ///
     /// Most drivers require the stream to be stopped (or never created);
     /// some additionally require that the host passed a valid window
-    /// handle to `init()` (this crate passes null — see `Driver::open`).
+    /// handle to `init()` (see `Driver::open`).
     /// The call blocks until the user closes the panel.
     pub fn control_panel(&mut self) -> Result<(), AsioError> {
         // SAFETY: `this` is a live interface pointer.
@@ -437,6 +440,19 @@ impl Driver {
     pub(crate) fn raw(&self) -> *mut Iasio {
         self.this()
     }
+}
+
+/// Ask a driver's COM object for its IASIO interface, through `query`
+/// (`QueryInterface` by an IID: the interface, or `None`). SDK hosts ask
+/// by the driver's own CLSID, which every driver answers; the ABI-wide
+/// [`abi::IID_IASIO`] (really ASIO4ALL's CLSID) is asked only if that
+/// fails, since a driver with a lax `QueryInterface` could hand back
+/// another of its interfaces for an IID it doesn't know.
+pub(crate) fn query_iasio(
+    clsid: &abi::AbiGuid,
+    mut query: impl FnMut(&abi::AbiGuid) -> Option<*mut c_void>,
+) -> Option<*mut c_void> {
+    query(clsid).or_else(|| if *clsid == abi::IID_IASIO { None } else { query(&abi::IID_IASIO) })
 }
 
 /// Read a NUL-terminated string from a fixed buffer.
@@ -466,9 +482,10 @@ mod tests {
     #[test]
     fn identity_queries() {
         let (fake, mut driver) = open_fake();
-        driver.init().unwrap();
+        let window = 0x1234 as *mut c_void;
+        driver.init(window).unwrap();
         assert!(fake.init_called.get());
-        assert!(fake.init_handle.get().is_null());
+        assert_eq!(fake.init_handle.get(), window, "the host's window reaches the driver");
         assert_eq!(driver.driver_name(), "FakeASIO");
         assert_eq!(driver.driver_version(), 0x0102);
         assert_eq!(driver.error_message(), "");
@@ -485,9 +502,9 @@ mod tests {
     fn buffer_sizes() {
         let (_fake, driver) = open_fake();
         let sizes = driver.buffer_sizes().unwrap();
-        assert_eq!(sizes, BufferSizes { min: 16, max: 2048, preferred: 512, granularity: 0 });
+        assert_eq!(sizes, BufferSizes { min: 16, max: 2048, preferred: 512, granularity: -1 });
         assert!(sizes.is_power_of_two_only());
-        assert!(!sizes.is_continuous());
+        assert!(!sizes.is_fixed());
     }
 
     #[test]
@@ -536,5 +553,45 @@ mod tests {
         assert_eq!(SampleType::Int24Lsb.size_bytes(), Some(3));
         assert_eq!(SampleType::Float32Lsb.size_bytes(), Some(4));
         assert_eq!(SampleType::Unknown(1).size_bytes(), None);
+    }
+
+    /// `QueryInterface` through the fake's vtable, as COM would.
+    fn qi(fake: &mut FakeDriver, iid: &abi::AbiGuid) -> Option<*mut c_void> {
+        let this = fake as *mut FakeDriver as *mut Iasio;
+        let mut out = core::ptr::null_mut();
+        // SAFETY: `this` is the live fake; `out` is writable.
+        let hr = unsafe { ((*(*this).lp_vtbl).query_interface)(this, iid, &mut out) };
+        (hr == 0).then_some(out)
+    }
+
+    const OWN: abi::AbiGuid =
+        abi::AbiGuid { data1: 0x1111_2222, data2: 0x3333, data3: 0x4444, data4: [5; 8] };
+
+    #[test]
+    fn iasio_is_asked_for_by_the_driver_s_clsid_first() {
+        let mut fake = FakeDriver::new();
+        fake.clsid = Some(OWN);
+        let got = query_iasio(&OWN, |iid| qi(&mut fake, iid));
+        assert!(got.is_some());
+        assert_eq!(*fake.asked.borrow(), vec![OWN], "the CLSID answered: nothing else asked");
+    }
+
+    #[test]
+    fn iasio_falls_back_to_the_abi_s_iid_for_a_driver_that_only_knows_it() {
+        let mut fake = FakeDriver::new();
+        let got = query_iasio(&OWN, |iid| qi(&mut fake, iid));
+        assert!(got.is_some());
+        assert_eq!(*fake.asked.borrow(), vec![OWN, abi::IID_IASIO]);
+        // A driver whose CLSID is the ABI's IID (ASIO4ALL) is asked once.
+        let mut fake = FakeDriver::new();
+        assert!(query_iasio(&abi::IID_IASIO, |iid| qi(&mut fake, iid)).is_some());
+        assert_eq!(*fake.asked.borrow(), vec![abi::IID_IASIO]);
+    }
+
+    #[test]
+    fn a_driver_answering_neither_is_not_opened() {
+        let mut fake = FakeDriver::new();
+        fake.knows_iid = false;
+        assert!(query_iasio(&OWN, |iid| qi(&mut fake, iid)).is_none());
     }
 }

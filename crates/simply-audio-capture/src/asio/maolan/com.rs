@@ -10,7 +10,10 @@ use windows::Win32::System::Com::{
 };
 use windows::core::{HRESULT, IUnknown, Interface};
 
+use windows::Win32::Foundation::E_NOINTERFACE;
+
 use crate::asio::maolan::abi::{IID_IASIO, Iasio};
+use crate::asio::maolan::driver::query_iasio;
 use crate::asio::maolan::registry::DriverInfo;
 use crate::asio::maolan::registry::imp::to_windows_guid;
 
@@ -79,10 +82,9 @@ impl DriverPtr {
 /// Instantiate an ASIO driver described by `info`.
 ///
 /// The driver DLL is loaded in-process (`CLSCTX_INPROC_SERVER`), created
-/// as `IUnknown`, and then queried for the `IASIO` interface. Most
-/// drivers answer `QueryInterface` with the fixed [`IID_IASIO`]; some
-/// drivers only accept their own coclass CLSID as the interface IID (the
-/// approach JUCE uses), so that is tried as a fallback.
+/// as `IUnknown`, and then queried for the `IASIO` interface: by the
+/// driver's own CLSID first, as SDK hosts ask, then by the fixed
+/// [`IID_IASIO`] (see `driver::query_iasio`).
 ///
 /// The returned [`DriverPtr`] must be dropped on the same thread that
 /// created it (STA rules).
@@ -93,18 +95,16 @@ pub fn create_driver(info: &DriverInfo) -> windows::core::Result<DriverPtr> {
     let unknown = unsafe {
         CoCreateInstance::<Option<&IUnknown>, IUnknown>(&clsid, None, CLSCTX_INPROC_SERVER)?
     };
-    // SAFETY: `unknown` is a live interface reference, the IID values are
-    // valid for the calls, and `ptr` is valid for writes of an interface
-    // pointer. QueryInterface follows COM rules.
-    let iid = to_windows_guid(&IID_IASIO);
-    let mut ptr: *mut core::ffi::c_void = core::ptr::null_mut();
-    let hr = unsafe { (unknown.vtable().QueryInterface)(unknown.as_raw(), &iid, &mut ptr) };
-    if hr.is_err() {
-        // Fallback for drivers that key their IASIO interface on their
-        // own CLSID instead of the ABI-wide IID.
-        ptr = core::ptr::null_mut();
-        unsafe { (unknown.vtable().QueryInterface)(unknown.as_raw(), &clsid, &mut ptr) }.ok()?;
-    }
+    let ptr = query_iasio(&info.clsid, |iid| {
+        let iid = to_windows_guid(iid);
+        let mut ptr: *mut core::ffi::c_void = core::ptr::null_mut();
+        // SAFETY: `unknown` is a live interface reference, the IID is
+        // valid for the call, and `ptr` is valid for writes of an
+        // interface pointer. QueryInterface follows COM rules.
+        let hr = unsafe { (unknown.vtable().QueryInterface)(unknown.as_raw(), &iid, &mut ptr) };
+        (hr.is_ok() && !ptr.is_null()).then_some(ptr)
+    })
+    .ok_or_else(|| windows::core::Error::from(E_NOINTERFACE))?;
     debug_assert!(!ptr.is_null());
     // SAFETY: on success QueryInterface returned an owned reference to
     // the IASIO interface which we take over; IUnknown's Drop releases it.

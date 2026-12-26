@@ -13,11 +13,11 @@
 //! The user callback runs on the driver's buffer-switch thread. It must
 //! not allocate, block, or hold locks for a significant time.
 
-use core::cell::Cell;
+use core::cell::UnsafeCell;
 use core::ffi::c_void;
 use core::fmt;
-use core::ptr;
-use core::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
+use core::ptr::{self, NonNull};
+use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering};
 
 use crate::asio::maolan::abi::{
     self, ASE_OK, AsioBool, AsioBufferInfo, AsioCallbacks, AsioTime, AsioTimeInfo, Iasio,
@@ -163,23 +163,37 @@ struct Channel {
 }
 
 /// Stream state reachable from the callback trampolines.
+///
+/// The host's thread (through [`Stream`]) and the driver's (through
+/// [`ACTIVE`]) both hold it, so it is only ever reached by `&`: what both
+/// touch is atomic, and what only the buffer switch touches (the buffers
+/// and the callback) is in an `UnsafeCell`, [`Audio`].
 struct StreamInner {
     driver: *mut Iasio,
+    /// The rate the driver last reported (`f64` bits).
+    current_rate: AtomicU64,
+    events: AtomicU32,
+    audio: UnsafeCell<Audio>,
+}
+
+/// What the buffer switch works on. Reached as `&mut` by one thread at a
+/// time: the host's while it sets the buffers up (before the engine
+/// starts), then only the driver's buffer switch (until it stops).
+struct Audio {
     frames: usize,
     num_inputs: usize,
     channels: Vec<Channel>,
     callback: Box<dyn FnMut(CallbackContext<'_>) + Send + 'static>,
-    current_rate: Cell<f64>,
     output_ready: bool,
-    events: AtomicU32,
 }
 
-impl StreamInner {
-    fn run_callback(&mut self, index: usize, time: Option<StreamTime>) {
+impl Audio {
+    fn run_callback(&mut self, driver: *mut Iasio, index: usize, time: Option<StreamTime>) {
         let frames = self.frames;
         for channel in self.channels.iter_mut().filter(|c| c.is_input) {
             // SAFETY: `createBuffers` returned valid half-buffers of
-            // `frames * size` bytes; the driver passes `index` in 0..2.
+            // `frames * size` bytes; `index` is 0 or 1 (checked by the
+            // trampolines).
             unsafe {
                 convert::to_f32(
                     channel.sample_type,
@@ -191,7 +205,7 @@ impl StreamInner {
         }
         // Split the fields so the callback can borrow the channels while
         // the boxed closure is invoked.
-        let StreamInner { channels, num_inputs, callback, .. } = self;
+        let Audio { channels, num_inputs, callback, .. } = self;
         callback(CallbackContext {
             channels,
             num_inputs: *num_inputs,
@@ -204,9 +218,8 @@ impl StreamInner {
             unsafe { convert::from_f32(channel.sample_type, &channel.scratch, channel.raw[index]) };
         }
         if self.output_ready {
-            // SAFETY: `driver` outlives the stream (mutably borrowed via
-            // `Stream<'a>`), and `outputReady` is a plain ABI call.
-            let driver = self.driver;
+            // SAFETY: the stream owns the driver, so `driver` outlives
+            // every buffer switch, and `outputReady` is a plain ABI call.
             unsafe {
                 let vtbl = (*(driver)).lp_vtbl.as_ref().expect("null vtable");
                 let _ = (vtbl.output_ready)(driver);
@@ -217,18 +230,42 @@ impl StreamInner {
 
 // --- callback trampolines (ABI: plain C function pointers) ------------
 
-fn with_inner(f: impl FnOnce(&mut StreamInner)) {
+/// The callback table, for the driver to keep: it holds on to the
+/// pointer `createBuffers` is given and calls through it until
+/// `disposeBuffers`, so the table must outlive every stream.
+static CALLBACKS: AsioCallbacks = AsioCallbacks {
+    buffer_switch: Some(buffer_switch_tr),
+    sample_rate_did_change: Some(sample_rate_did_change_tr),
+    asio_message: Some(asio_message_tr),
+    buffer_switch_time_info: Some(buffer_switch_time_info_tr),
+};
+
+/// `f` on the active stream's state, if there is one.
+fn with_active(f: impl FnOnce(&StreamInner)) {
     let p = ACTIVE.load(Ordering::Acquire);
-    if !p.is_null() {
-        // SAFETY: set at stream creation, cleared before destruction; the
-        // driver only invokes callbacks between createBuffers and
-        // disposeBuffers.
-        f(unsafe { &mut *p });
+    // SAFETY: set once the state is made and cleared (after
+    // `disposeBuffers`, so not during a callback) before it is freed;
+    // only `&` is ever made of it.
+    if let Some(inner) = unsafe { p.as_ref() } {
+        f(inner);
     }
 }
 
+/// Run a buffer switch for half `index` (anything but 0 or 1 is ignored).
+fn switch(index: i32, time: Option<StreamTime>) {
+    if !(0..2).contains(&index) {
+        return;
+    }
+    with_active(|inner| {
+        // SAFETY: only the buffer switch reaches `audio` while the engine
+        // runs (see [`Audio`]), and the driver makes one switch at a time.
+        let audio = unsafe { &mut *inner.audio.get() };
+        audio.run_callback(inner.driver, index as usize, time);
+    });
+}
+
 unsafe extern "C" fn buffer_switch_tr(index: i32, _direct: AsioBool) {
-    with_inner(|inner| inner.run_callback(index as usize, None));
+    switch(index, None);
 }
 
 unsafe extern "C" fn buffer_switch_time_info_tr(
@@ -236,18 +273,16 @@ unsafe extern "C" fn buffer_switch_time_info_tr(
     index: i32,
     _direct: AsioBool,
 ) -> *mut AsioTime {
-    with_inner(|inner| {
-        // SAFETY: the driver passes a valid AsioTime for this switch.
-        let time = unsafe { (*params).time_info };
-        inner.run_callback(index as usize, Some(StreamTime::from_raw(time)));
-    });
+    // SAFETY: the driver passes a valid AsioTime for this switch (or null).
+    let time = unsafe { params.as_ref() }.map(|p| StreamTime::from_raw(p.time_info));
+    switch(index, time);
     params
 }
 
 unsafe extern "C" fn sample_rate_did_change_tr(rate: f64) {
-    with_inner(|inner| {
-        inner.current_rate.set(rate);
-        inner.events.fetch_or(event::SAMPLE_RATE_CHANGED, Ordering::Relaxed);
+    with_active(|inner| {
+        inner.current_rate.store(rate.to_bits(), Ordering::Relaxed);
+        inner.events.fetch_or(event::SAMPLE_RATE_CHANGED, Ordering::Release);
     });
 }
 
@@ -266,11 +301,9 @@ unsafe extern "C" fn asio_message_tr(
         _ => None,
     };
     if let Some(bit) = bit {
-        let p = ACTIVE.load(Ordering::Relaxed);
-        if !p.is_null() {
-            // SAFETY: pointer valid while a stream is active.
-            unsafe { (*p).events.fetch_or(bit, Ordering::Relaxed) };
-        }
+        with_active(|inner| {
+            inner.events.fetch_or(bit, Ordering::Release);
+        });
     }
     match selector {
         K_ASIO_SELECTOR_SUPPORTED => match value {
@@ -293,24 +326,27 @@ unsafe extern "C" fn asio_message_tr(
     }
 }
 
-/// Pick a buffer size that satisfies the driver's constraints.
+/// Pick a buffer size that satisfies the driver's constraints. The ASIO
+/// ABI's granularity: -1, powers of two between `min` and `max`; 0, one
+/// size only (`min` = `max`, the preferred one); otherwise the step from
+/// `min`.
 fn negotiate_buffer_size(requested: usize, sizes: &BufferSizes) -> i32 {
     let min = i64::from(sizes.min).max(1);
     let max = i64::from(sizes.max).max(min);
     let mut v = (requested as i64).clamp(min, max);
     match sizes.granularity {
-        -1 => {}
-        0 => {
-            // Power-of-two sizes only: snap down to the previous power of
-            // two, keeping at least `min`.
+        -1 => {
+            // Snap down to the previous power of two, keeping at least
+            // `min`.
             let mut p: i64 = 1;
             while p.saturating_mul(2) <= v {
                 p *= 2;
             }
             v = p.max(min);
         }
+        0 => v = i64::from(sizes.preferred).clamp(min, max),
         g => {
-            let g = i64::from(g);
+            let g = i64::from(g).abs();
             v = min + ((v - min + g / 2) / g).max(0) * g;
             v = v.clamp(min, max);
         }
@@ -318,18 +354,26 @@ fn negotiate_buffer_size(requested: usize, sizes: &BufferSizes) -> i32 {
     v as i32
 }
 
-/// A running or ready stream. Borrows the driver mutably: while the
-/// stream exists, nothing else can touch the driver. Dropping stops the
-/// stream and disposes the buffers.
-pub struct Stream<'a> {
-    driver: &'a mut Driver,
-    inner: Box<StreamInner>,
+/// A running or ready stream. It owns its driver: while the stream
+/// exists, nothing else can touch the driver, and dropping the stream
+/// stops it, disposes the buffers and releases the driver.
+pub struct Stream {
+    driver: Driver,
+    /// Made by `Box::into_raw` and freed in `drop`, after `ACTIVE` lets
+    /// go of it; only ever reached by `&` (see [`StreamInner`]).
+    inner: NonNull<StreamInner>,
+    channels: usize,
     started: bool,
     /// Negotiated buffer size in frames (may differ from the request).
     pub buffer_size: usize,
 }
 
-impl Stream<'_> {
+impl Stream {
+    fn inner(&self) -> &StreamInner {
+        // SAFETY: live until `drop`; shared access only.
+        unsafe { self.inner.as_ref() }
+    }
+
     /// Start the driver's engine; buffer switches begin arriving on the
     /// callback.
     pub fn start(&mut self) -> Result<(), AsioError> {
@@ -354,45 +398,66 @@ impl Stream<'_> {
     /// Sample rate as last reported by the driver (may have changed
     /// mid-stream; see [`Stream::take_events`]).
     pub fn current_sample_rate(&self) -> f64 {
-        self.inner.current_rate.get()
+        f64::from_bits(self.inner().current_rate.load(Ordering::Relaxed))
     }
 
     /// Drain pending driver events; returns the accumulated bitmask of
     /// `event::*` bits.
     pub fn take_events(&self) -> u32 {
-        self.inner.events.swap(0, Ordering::Relaxed)
+        self.inner().events.swap(0, Ordering::Acquire)
+    }
+
+    /// The driver the stream runs on.
+    pub fn driver(&self) -> &Driver {
+        &self.driver
     }
 }
 
-impl Drop for Stream<'_> {
+impl Drop for Stream {
     fn drop(&mut self) {
         let _ = self.stop();
         let _ = self.driver.dispose_buffers();
-        ACTIVE.store(ptr::null_mut(), Ordering::Release);
+        release(self.inner);
     }
 }
 
-impl fmt::Debug for Stream<'_> {
+/// Let `ACTIVE` go of `inner` and free it. Only once the driver has
+/// disposed its buffers: it calls back no more.
+fn release(inner: NonNull<StreamInner>) {
+    let _ = ACTIVE.compare_exchange(
+        inner.as_ptr(),
+        ptr::null_mut(),
+        Ordering::AcqRel,
+        Ordering::Acquire,
+    );
+    // SAFETY: made by `Box::into_raw` in `Driver::stream`; nothing
+    // reaches it any more.
+    drop(unsafe { Box::from_raw(inner.as_ptr()) });
+}
+
+impl fmt::Debug for Stream {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Stream")
-            .field("frames", &self.inner.frames)
-            .field("channels", &self.inner.channels.len())
+            .field("frames", &self.buffer_size)
+            .field("channels", &self.channels)
             .field("started", &self.started)
             .finish_non_exhaustive()
     }
 }
 
 impl Driver {
-    /// Open a stream: negotiate the sample rate and buffer size, query
-    /// channel formats, allocate buffers, and install the callback table.
+    /// Open a stream on this driver, which it then owns: negotiate the
+    /// sample rate and buffer size, query channel formats, allocate
+    /// buffers, and install the callback table. On failure the driver is
+    /// released.
     ///
     /// The callback runs on the driver's buffer-switch thread; see the
     /// module docs for the real-time rules.
     pub fn stream(
-        &mut self,
+        mut self,
         config: &StreamConfig,
         callback: impl FnMut(CallbackContext<'_>) + Send + 'static,
-    ) -> Result<Stream<'_>, StreamError> {
+    ) -> Result<Stream, StreamError> {
         if !config.sample_rate.is_finite() || config.sample_rate <= 0.0 {
             return Err(AsioError::InvalidParameter.into());
         }
@@ -427,38 +492,41 @@ impl Driver {
             channel.scratch.resize(frames, 0.0);
         }
 
+        let count = channels.len();
         let inner = Box::new(StreamInner {
             driver: self.raw(),
-            frames,
-            num_inputs: config.num_inputs,
-            channels,
-            callback: Box::new(callback),
-            current_rate: Cell::new(config.sample_rate),
-            output_ready: false,
+            current_rate: AtomicU64::new(config.sample_rate.to_bits()),
             events: AtomicU32::new(0),
+            audio: UnsafeCell::new(Audio {
+                frames,
+                num_inputs: config.num_inputs,
+                channels,
+                callback: Box::new(callback),
+                output_ready: false,
+            }),
         });
-        let ptr = Box::into_raw(inner);
+        let inner = NonNull::from(Box::leak(inner));
         if ACTIVE
-            .compare_exchange(ptr::null_mut(), ptr, Ordering::AcqRel, Ordering::Acquire)
+            .compare_exchange(ptr::null_mut(), inner.as_ptr(), Ordering::AcqRel, Ordering::Acquire)
             .is_err()
         {
-            // SAFETY: freshly allocated above, never shared.
-            drop(unsafe { Box::from_raw(ptr) });
+            // SAFETY: made above, never shared.
+            drop(unsafe { Box::from_raw(inner.as_ptr()) });
             return Err(StreamError::Busy);
         }
 
-        match self.setup_buffers(unsafe { &mut *ptr }, &sizes) {
+        // SAFETY: the engine isn't running, so no buffer switch reaches
+        // `audio` (the driver may send messages meanwhile: they touch
+        // only the atomics); this is the only `&mut` made of it here.
+        let audio = unsafe { &mut *(*inner.as_ptr()).audio.get() };
+        match self.setup_buffers(audio, &sizes) {
             Ok(()) => {
-                // SAFETY: ACTIVE holds the box; we take ownership back.
-                let inner = unsafe { Box::from_raw(ptr) };
-                Ok(Stream { driver: self, inner, started: false, buffer_size: frames })
+                let buffer_size = audio.frames;
+                Ok(Stream { driver: self, inner, channels: count, started: false, buffer_size })
             }
             Err(e) => {
                 let _ = self.dispose_buffers();
-                ACTIVE.store(ptr::null_mut(), Ordering::Release);
-                // SAFETY: owned here; no driver callbacks will fire after
-                // disposeBuffers.
-                drop(unsafe { Box::from_raw(ptr) });
+                release(inner);
                 Err(e)
             }
         }
@@ -467,15 +535,11 @@ impl Driver {
     /// Allocate driver buffers, install the callback table, and probe
     /// `outputReady` support (the empirical approach: call it once and
     /// check for `ASE_OK`, as JUCE does).
-    fn setup_buffers(
-        &mut self,
-        inner: &mut StreamInner,
-        sizes: &BufferSizes,
-    ) -> Result<(), StreamError> {
-        fn create(driver: &Driver, inner: &mut StreamInner, frames: i32) -> Result<(), AsioError> {
-            let mut infos: Vec<AsioBufferInfo> = Vec::with_capacity(inner.channels.len());
+    fn setup_buffers(&mut self, audio: &mut Audio, sizes: &BufferSizes) -> Result<(), StreamError> {
+        fn create(driver: &Driver, audio: &mut Audio, frames: i32) -> Result<(), AsioError> {
+            let mut infos: Vec<AsioBufferInfo> = Vec::with_capacity(audio.channels.len());
             let (mut in_idx, mut out_idx) = (0i32, 0i32);
-            for channel in &inner.channels {
+            for channel in &audio.channels {
                 let index = if channel.is_input {
                     let i = in_idx;
                     in_idx += 1;
@@ -486,58 +550,48 @@ impl Driver {
                     i
                 };
                 infos.push(AsioBufferInfo {
-                    is_input: if channel.is_input {
-                        crate::asio::maolan::abi::ASIO_TRUE
-                    } else {
-                        crate::asio::maolan::abi::ASIO_FALSE
-                    },
+                    is_input: if channel.is_input { abi::ASIO_TRUE } else { abi::ASIO_FALSE },
                     channel: index,
                     buffers: [ptr::null_mut(); 2],
                 });
             }
-            let mut callbacks = AsioCallbacks {
-                buffer_switch: Some(buffer_switch_tr),
-                sample_rate_did_change: Some(sample_rate_did_change_tr),
-                asio_message: Some(asio_message_tr),
-                buffer_switch_time_info: Some(buffer_switch_time_info_tr),
-            };
             let num_channels = infos.len() as i32;
-            // SAFETY: `infos` is valid for `num_channels` entries;
-            // `callbacks` lives for the call. The driver fills
-            // `infos[i].buffers`.
+            // SAFETY: `infos` is valid for `num_channels` entries; the
+            // callback table is static, and the driver only reads it. The
+            // driver fills `infos[i].buffers`.
             check(unsafe {
                 (driver.vtbl().create_buffers)(
                     driver.this(),
                     infos.as_mut_ptr(),
                     num_channels,
                     frames,
-                    &mut callbacks,
+                    ptr::addr_of!(CALLBACKS).cast_mut(),
                 )
             })?;
-            for (channel, info) in inner.channels.iter_mut().zip(&infos) {
+            for (channel, info) in audio.channels.iter_mut().zip(&infos) {
                 channel.raw = info.buffers.map(|p| p.cast::<u8>());
             }
             Ok(())
         }
 
-        let mut result = create(self, inner, inner.frames as i32);
-        if result.is_err() && inner.frames as i32 != sizes.preferred {
+        let mut result = create(self, audio, audio.frames as i32);
+        if result.is_err() && audio.frames as i32 != sizes.preferred {
             // Retry once with the driver's preferred size (some drivers
             // reject sizes outside a narrower internal range).
             let _ = self.dispose_buffers();
             let preferred = negotiate_buffer_size(sizes.preferred as usize, sizes) as usize;
-            inner.frames = preferred;
-            for channel in &mut inner.channels {
+            audio.frames = preferred;
+            for channel in &mut audio.channels {
                 channel.scratch.resize(preferred, 0.0);
             }
-            result = create(self, inner, preferred as i32);
+            result = create(self, audio, preferred as i32);
         }
         result?;
 
         // Empirical outputReady probe: supported iff it returns ASE_OK.
         // SAFETY: plain ABI call on a live driver.
         let code = unsafe { (self.vtbl().output_ready)(self.this()) };
-        inner.output_ready = code == ASE_OK;
+        audio.output_ready = code == ASE_OK;
         Ok(())
     }
 }
@@ -552,14 +606,20 @@ mod tests {
 
     #[test]
     fn negotiates_buffer_size() {
-        let sizes = BufferSizes { min: 16, max: 2048, preferred: 512, granularity: 0 };
+        // -1: powers of two (the ABI's meaning, not "continuous").
+        let sizes = BufferSizes { min: 16, max: 2048, preferred: 512, granularity: -1 };
         assert_eq!(negotiate_buffer_size(512, &sizes), 512);
         assert_eq!(negotiate_buffer_size(500, &sizes), 256);
         assert_eq!(negotiate_buffer_size(4096, &sizes), 2048);
         assert_eq!(negotiate_buffer_size(1, &sizes), 16);
 
-        let continuous = BufferSizes { min: 32, max: 480, preferred: 192, granularity: -1 };
+        let continuous = BufferSizes { min: 32, max: 480, preferred: 192, granularity: 1 };
         assert_eq!(negotiate_buffer_size(100, &continuous), 100);
+
+        // 0: one size only, whatever is asked.
+        let fixed = BufferSizes { min: 256, max: 256, preferred: 256, granularity: 0 };
+        assert_eq!(negotiate_buffer_size(100, &fixed), 256);
+        assert_eq!(negotiate_buffer_size(4096, &fixed), 256);
 
         let stepped = BufferSizes { min: 64, max: 1024, preferred: 512, granularity: 48 };
         assert_eq!(negotiate_buffer_size(100, &stepped), 64 + 48);
@@ -570,7 +630,7 @@ mod tests {
         let _lock = STREAM_LOCK.lock().unwrap();
         let mut fake = FakeDriver::new();
         let raw = (&mut *fake) as *mut FakeDriver as *mut Iasio;
-        let mut driver = unsafe { Driver::from_raw(raw) };
+        let driver = unsafe { Driver::from_raw(raw) };
         let err = driver
             .stream(
                 &StreamConfig {
@@ -595,7 +655,7 @@ mod tests {
             ch.name = "f32".to_owned();
         }
         let raw = (&mut *fake) as *mut FakeDriver as *mut Iasio;
-        let mut driver = unsafe { Driver::from_raw(raw) };
+        let driver = unsafe { Driver::from_raw(raw) };
 
         let frames = 64usize;
         let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -673,7 +733,7 @@ mod tests {
         let mut fake = FakeDriver::new();
         fake.supports_time_info = false;
         let raw = (&mut *fake) as *mut FakeDriver as *mut Iasio;
-        let mut driver = unsafe { Driver::from_raw(raw) };
+        let driver = unsafe { Driver::from_raw(raw) };
         let switches = std::sync::Arc::new(std::sync::Mutex::new(0u32));
         let switches_cb = switches.clone();
         let mut stream = driver
@@ -704,7 +764,7 @@ mod tests {
         let mut fake = FakeDriver::new();
         fake.channels[0].sample_type = SampleType::Float64Lsb.raw();
         let raw = (&mut *fake) as *mut FakeDriver as *mut Iasio;
-        let mut driver = unsafe { Driver::from_raw(raw) };
+        let driver = unsafe { Driver::from_raw(raw) };
         let err = driver
             .stream(
                 &StreamConfig {
@@ -724,10 +784,10 @@ mod tests {
         let _lock = STREAM_LOCK.lock().unwrap();
         let mut fake_a = FakeDriver::new();
         let raw_a = (&mut *fake_a) as *mut FakeDriver as *mut Iasio;
-        let mut driver_a = unsafe { Driver::from_raw(raw_a) };
+        let driver_a = unsafe { Driver::from_raw(raw_a) };
         let mut fake_b = FakeDriver::new();
         let raw_b = (&mut *fake_b) as *mut FakeDriver as *mut Iasio;
-        let mut driver_b = unsafe { Driver::from_raw(raw_b) };
+        let driver_b = unsafe { Driver::from_raw(raw_b) };
 
         let cfg =
             StreamConfig { sample_rate: 48_000.0, buffer_size: 64, num_inputs: 0, num_outputs: 1 };
@@ -736,7 +796,73 @@ mod tests {
         assert!(matches!(err, StreamError::Busy));
         drop(first);
         // After the first stream is dropped, the slot is free again.
-        let second = driver_b.stream(&cfg, |_| {}).unwrap();
+        let second = unsafe { Driver::from_raw(raw_b) }.stream(&cfg, |_| {}).unwrap();
         drop(second);
+    }
+
+    fn input_stream(fake: &mut FakeDriver) -> Stream {
+        let raw = fake as *mut FakeDriver as *mut Iasio;
+        // SAFETY: every caller's fake outlives the stream.
+        let driver = unsafe { Driver::from_raw(raw) };
+        let cfg =
+            StreamConfig { sample_rate: 48_000.0, buffer_size: 64, num_inputs: 2, num_outputs: 0 };
+        driver.stream(&cfg, |_| {}).unwrap()
+    }
+
+    #[test]
+    fn the_driver_keeps_a_callback_table_that_outlives_the_stream_s_making() {
+        let _lock = STREAM_LOCK.lock().unwrap();
+        let mut fake = FakeDriver::new();
+        let stream = input_stream(&mut fake);
+        assert_eq!(fake.callback_table(), ptr::addr_of!(CALLBACKS), "the static table, not a copy");
+        // The stream owns its driver.
+        assert_eq!(stream.driver().driver_name(), "FakeASIO");
+        drop(stream);
+        assert!(fake.callback_table().is_null(), "disposed with the stream");
+    }
+
+    #[test]
+    fn the_driver_s_thread_reports_a_rate_and_news_the_host_reads() {
+        let _lock = STREAM_LOCK.lock().unwrap();
+        let mut fake = FakeDriver::new();
+        let stream = input_stream(&mut fake);
+        assert_eq!(stream.current_sample_rate(), 48_000.0);
+        let rate = CALLBACKS.sample_rate_did_change.unwrap();
+        let message = CALLBACKS.asio_message.unwrap();
+        // As a driver would: from a thread of its own.
+        std::thread::spawn(move || unsafe {
+            rate(44_100.0);
+            message(K_ASIO_RESET_REQUEST, 0, ptr::null_mut(), ptr::null_mut());
+        })
+        .join()
+        .unwrap();
+        assert_eq!(stream.current_sample_rate(), 44_100.0);
+        assert_eq!(stream.take_events(), event::SAMPLE_RATE_CHANGED | event::RESET_REQUESTED);
+        assert_eq!(stream.take_events(), 0, "taken once");
+    }
+
+    #[test]
+    fn a_buffer_switch_for_a_half_that_isn_t_is_ignored() {
+        let _lock = STREAM_LOCK.lock().unwrap();
+        let mut fake = FakeDriver::new();
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let counted = std::sync::Arc::clone(&calls);
+        let raw = (&mut *fake) as *mut FakeDriver as *mut Iasio;
+        let driver = unsafe { Driver::from_raw(raw) };
+        let cfg =
+            StreamConfig { sample_rate: 48_000.0, buffer_size: 64, num_inputs: 1, num_outputs: 0 };
+        let mut stream = driver
+            .stream(&cfg, move |_| {
+                counted.fetch_add(1, Ordering::Relaxed);
+            })
+            .unwrap();
+        stream.start().unwrap();
+        let switch = CALLBACKS.buffer_switch.unwrap();
+        unsafe {
+            switch(2, abi::ASIO_TRUE);
+            switch(-1, abi::ASIO_TRUE);
+            switch(1, abi::ASIO_TRUE);
+        }
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
     }
 }

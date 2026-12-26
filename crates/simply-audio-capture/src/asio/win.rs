@@ -4,28 +4,76 @@
 //! It runs on the host's thread, a single-threaded COM apartment, whose
 //! messages it dispatches between commands ([`Backend::idle`]): a driver
 //! may post to a window of its own made on the thread that opened it.
-//! A stream borrows its driver for as long as it runs, so the open driver
-//! is boxed and its box given back only after the stream is dropped.
+//! Each driver is given a hidden message-only window of that thread at
+//! `init`, for drivers that want one. A stream owns its driver.
 
 use super::maolan::stream::event;
 use super::maolan::{CallbackContext, Driver, DriverInfo, Stream, StreamConfig};
+use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage,
+    CreateWindowExW, DestroyWindow, DispatchMessageW, HWND_MESSAGE, MSG, PM_REMOVE, PeekMessageW,
+    TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE,
 };
+use windows::core::w;
 
 use super::{Backend, Listed, News, OnBuffer, Opened, Planar};
 use crate::{Error, ErrorKind};
 
 pub(crate) struct Maolan {
-    com: Option<super::maolan::com::ComGuard>,
+    // Dropped in this order: the open driver, its window, then COM.
     open: Option<Open>,
+    window: Option<Window>,
+    com: Option<super::maolan::com::ComGuard>,
 }
 
-/// The open driver: boxed, and lent to its stream while one runs.
-struct Open {
-    driver: *mut Driver,
-    opened: Opened,
-    stream: Option<Stream<'static>>,
+/// The open driver, or (once started) the stream that owns it.
+enum Open {
+    Idle(Driver, Opened),
+    Streaming(Stream),
+}
+
+/// A hidden message-only window of this thread, given to drivers at
+/// `init`: some drivers fail to initialise, or to show their panel,
+/// without one.
+struct Window(HWND);
+
+impl Window {
+    fn new() -> Option<Window> {
+        // SAFETY: a predefined class, no creation data; the window is
+        // destroyed on this thread in `drop`.
+        let made = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                w!("simply-audio-capture ASIO"),
+                WINDOW_STYLE(0),
+                0,
+                0,
+                0,
+                0,
+                Some(HWND_MESSAGE),
+                None,
+                None,
+                None,
+            )
+        };
+        match made {
+            Ok(hwnd) => Some(Window(hwnd)),
+            Err(e) => {
+                eprintln!(
+                    "simply-audio-capture: no window for ASIO drivers ({e}); giving them none"
+                );
+                None
+            }
+        }
+    }
+}
+
+impl Drop for Window {
+    fn drop(&mut self) {
+        // SAFETY: made on this thread by `Window::new`, destroyed once.
+        let _ = unsafe { DestroyWindow(self.0) };
+    }
 }
 
 impl Maolan {
@@ -40,7 +88,8 @@ impl Maolan {
                 None
             }
         };
-        Maolan { com, open: None }
+        let window = com.as_ref().and_then(|_| Window::new());
+        Maolan { open: None, window, com }
     }
 
     fn info(&self, name: &str) -> Result<DriverInfo, Error> {
@@ -62,7 +111,8 @@ impl Maolan {
             ));
         };
         let info = self.info(name)?;
-        let driver = Driver::open(&info, com).map_err(|e| refused(name, e))?;
+        let window = self.window.as_ref().map_or(std::ptr::null_mut(), |w| w.0.0);
+        let driver = Driver::open(&info, com, window).map_err(|e| refused(name, e))?;
         let read = |what: &str, e: super::maolan::AsioError| {
             Error::new(ErrorKind::Device, format!("ASIO driver {name:?}: reading its {what}: {e}"))
         };
@@ -117,16 +167,19 @@ impl Backend for Maolan {
     fn open(&mut self, name: &str) -> Result<Opened, Error> {
         self.close();
         let (driver, opened) = self.load(name)?;
-        let driver = Box::into_raw(Box::new(driver));
-        self.open = Some(Open { driver, opened, stream: None });
+        self.open = Some(Open::Idle(driver, opened));
         Ok(opened)
     }
 
     fn start(&mut self, mut on: OnBuffer) -> Result<(), Error> {
-        let Some(open) = self.open.as_mut() else {
-            return Err(Error::new(ErrorKind::Device, "no ASIO driver is open"));
+        let (driver, opened) = match self.open.take() {
+            Some(Open::Idle(driver, opened)) => (driver, opened),
+            Some(streaming) => {
+                self.open = Some(streaming);
+                return Err(Error::new(ErrorKind::Device, "the ASIO driver is already streaming"));
+            }
+            None => return Err(Error::new(ErrorKind::Device, "no ASIO driver is open")),
         };
-        let opened = open.opened;
         let config = StreamConfig {
             // Its own rate: a driver is never retuned.
             sample_rate: f64::from(opened.rate),
@@ -134,12 +187,10 @@ impl Backend for Maolan {
             num_inputs: usize::from(opened.inputs),
             num_outputs: 0,
         };
-        // SAFETY: the box lives until `close`, which drops the stream
-        // first; nothing else touches the driver while the stream holds it.
-        let driver: &'static mut Driver = unsafe { &mut *open.driver };
         let ns_per_frame = 1e9 / f64::from(opened.rate.max(1));
         let mut stream = driver
             .stream(&config, move |ctx: CallbackContext<'_>| {
+                // On failure the driver is let go: the host closes it anyway.
                 // Called as the buffer's last frame arrives: its first was
                 // captured a buffer earlier.
                 let back = (ctx.frames() as f64 * ns_per_frame) as u64;
@@ -147,22 +198,21 @@ impl Backend for Maolan {
             })
             .map_err(|e| Error::new(ErrorKind::Device, format!("ASIO stream: {e}")))?;
         stream.start().map_err(|e| Error::new(ErrorKind::Device, format!("ASIO start: {e}")))?;
-        open.stream = Some(stream);
+        self.open = Some(Open::Streaming(stream));
         Ok(())
     }
 
     fn close(&mut self) {
-        if let Some(mut open) = self.open.take() {
-            // Stops it and gives the driver its buffers back.
-            drop(open.stream.take());
-            // SAFETY: made by `Box::into_raw` in `open`, no longer lent.
-            drop(unsafe { Box::from_raw(open.driver) });
-        }
+        // A stream stops, gives the driver its buffers back, then lets
+        // the driver go.
+        self.open = None;
     }
 
     fn news(&mut self) -> News {
-        let bits =
-            self.open.as_ref().and_then(|o| o.stream.as_ref()).map_or(0, |s| s.take_events());
+        let bits = match &self.open {
+            Some(Open::Streaming(stream)) => stream.take_events(),
+            _ => 0,
+        };
         let remake = event::RESET_REQUESTED
             | event::BUFFER_SIZE_CHANGED
             | event::RESYNC_REQUESTED

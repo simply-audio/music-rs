@@ -3,7 +3,9 @@
 //! Drivers are registered under `HKLM\SOFTWARE\ASIO` (with a
 //! `WOW6432Node` mirror for 32-bit drivers on 64-bit Windows): each
 //! subkey is a driver, holding a `CLSID` string value and an optional
-//! `Description` string value.
+//! `Description` string value. Only the view of this process's own
+//! bitness is read: a driver is a DLL loaded in-process, so one of the
+//! other bitness can't be loaded at all ([`views`]).
 
 use std::io;
 
@@ -36,6 +38,19 @@ impl std::fmt::Display for DriverInfo {
 /// registry key is absent.
 pub fn drivers() -> io::Result<Vec<DriverInfo>> {
     imp::enumerate()
+}
+
+/// A view of the registry: 64-bit, or the 32-bit `WOW6432Node` mirror.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum View {
+    Bits64,
+    Bits32,
+}
+
+/// The views holding the drivers a process can load: those of its own
+/// bitness (`bits64`: a 64-bit process).
+pub(crate) fn views(bits64: bool) -> &'static [View] {
+    if bits64 { &[View::Bits64] } else { &[View::Bits32] }
 }
 
 /// Parse a CLSID string (`{XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX}`, braces
@@ -101,7 +116,7 @@ pub(crate) mod imp {
     };
     use windows::core::PCWSTR;
 
-    use super::{DriverInfo, dedup, parse_driver};
+    use super::{DriverInfo, View, dedup, parse_driver, views};
     use crate::asio::maolan::abi::AbiGuid;
 
     const ASIO_KEY_PATH: &str = "SOFTWARE\\ASIO";
@@ -226,10 +241,12 @@ pub(crate) mod imp {
     }
 
     pub fn enumerate() -> io::Result<Vec<DriverInfo>> {
-        // Query both registry views so 64-bit hosts also see 32-bit-only
-        // driver registrations; dedup prefers the 64-bit view.
         let mut all = Vec::new();
-        for view in [KEY_WOW64_64KEY, KEY_WOW64_32KEY] {
+        for view in views(cfg!(target_pointer_width = "64")) {
+            let view = match view {
+                View::Bits64 => KEY_WOW64_64KEY,
+                View::Bits32 => KEY_WOW64_32KEY,
+            };
             let Some(root) = Key::open_asio(view)? else {
                 continue;
             };
@@ -326,5 +343,11 @@ mod tests {
         // On non-Windows this is the stub; on Windows CI runners typically
         // have no ASIO drivers — either way it must succeed.
         assert!(drivers().is_ok());
+    }
+
+    #[test]
+    fn a_process_reads_only_the_view_of_its_own_bitness() {
+        assert_eq!(views(true), &[View::Bits64], "a 64-bit process can't load 32-bit drivers");
+        assert_eq!(views(false), &[View::Bits32]);
     }
 }

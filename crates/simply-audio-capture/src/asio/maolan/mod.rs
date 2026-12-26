@@ -15,8 +15,38 @@
 //! # Changes from upstream
 //!
 //! - Paths: `crate::` became `crate::asio::maolan::`; crate-level lint
-//!   attributes became this module's; dead code and unused re-exports are allowed (it is kept
-//!   whole, not trimmed to what `win.rs` calls).
+//!   attributes became this module's; dead code and unused re-exports
+//!   are allowed (it is kept whole, not trimmed to what `win.rs` calls);
+//!   formatted with this workspace's rustfmt; the quick start below is
+//!   text, not a doc test.
+//! - `stream`: the state the driver's thread and the host's share is
+//!   reached only by `&` (upstream made a `&mut` of it from the global
+//!   pointer while `Stream` held it): the rate and the news are atomics,
+//!   what only the buffer switch touches is in an `UnsafeCell`, and the
+//!   stream holds the state by raw pointer, not a `Box`.
+//! - `stream`: the callback table given to `createBuffers` is a static
+//!   (upstream gave a pointer to a local, which a driver keeps and calls
+//!   through after it is gone). The fake now keeps the pointer too.
+//! - `stream`: a stream owns its driver (`Driver::stream` takes it by
+//!   value; upstream borrowed it, so a stream and its driver could not
+//!   be held side by side). `Stream::driver` lends it.
+//! - `stream`: a buffer switch for a half other than 0 or 1 is ignored;
+//!   a null `ASIOTime` is a switch without time; the negotiated size
+//!   reported is the one the buffers were made at (upstream kept the
+//!   first try's after a retry at the preferred size).
+//! - `driver` and `stream`: buffer granularity as the ABI means it, -1
+//!   powers of two and 0 one size only (upstream had them the other way
+//!   round); `BufferSizes::is_continuous` became `is_fixed`.
+//! - `driver`: `Driver::open` and `Driver::init` take the host's window
+//!   handle for `init` (upstream always gave null).
+//! - `com`, `driver`: IASIO is asked for by the driver's CLSID first, the
+//!   ABI-wide IID only if that fails (`driver::query_iasio`; upstream
+//!   asked the IID first).
+//! - `registry`: only the registry view of this process's bitness is
+//!   read (`registry::views`; upstream read both, listing 32-bit drivers
+//!   a 64-bit process can't load).
+//! - `fake`: records the IIDs asked, answers a CLSID of its own, keeps
+//!   the callback table by pointer, defaults to granularity -1.
 //!
 //! # Upstream's overview
 //!

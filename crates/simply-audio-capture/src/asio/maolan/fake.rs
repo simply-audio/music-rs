@@ -98,7 +98,16 @@ pub struct FakeDriver {
     pub host_supports_output_ready: Cell<bool>,
     /// Last buffer size passed to `createBuffers`.
     pub last_buffer_size: Cell<i32>,
-    callbacks: RefCell<Option<AsioCallbacks>>,
+    /// A CLSID the driver's `QueryInterface` answers for IASIO, besides
+    /// the ABI-wide IID.
+    pub clsid: Option<abi::AbiGuid>,
+    /// Whether `QueryInterface` answers the ABI-wide IID.
+    pub knows_iid: bool,
+    /// Every IID `QueryInterface` was asked for, in order.
+    pub asked: RefCell<Vec<abi::AbiGuid>>,
+    /// The host's callback table, kept by pointer as a real driver keeps
+    /// it: a host whose table doesn't outlive the stream is caught.
+    callbacks: Cell<*const AsioCallbacks>,
     buffers: RefCell<Vec<Box<[u8]>>>,
     sample_position: Cell<i64>,
     current_rate: Cell<f64>,
@@ -132,7 +141,7 @@ impl FakeDriver {
             min_size: 16,
             max_size: 2048,
             preferred_size: 512,
-            granularity: 0,
+            granularity: -1,
             supported_rates: vec![44_100.0, 48_000.0, 96_000.0],
             channels,
             init_called: Cell::new(false),
@@ -145,12 +154,20 @@ impl FakeDriver {
             host_supports_time_info: Cell::new(false),
             host_supports_output_ready: Cell::new(false),
             last_buffer_size: Cell::new(0),
-            callbacks: RefCell::new(None),
+            clsid: None,
+            knows_iid: true,
+            asked: RefCell::new(Vec::new()),
+            callbacks: Cell::new(core::ptr::null()),
             buffers: RefCell::new(Vec::new()),
             sample_position: Cell::new(0),
             current_rate: Cell::new(48_000.0),
             refcount: Cell::new(1),
         })
+    }
+
+    /// The callback table the host gave `createBuffers` (null: none).
+    pub fn callback_table(&self) -> *const AsioCallbacks {
+        self.callbacks.get()
     }
 
     /// Current sample rate as the driver reports it.
@@ -162,7 +179,11 @@ impl FakeDriver {
     /// callback installed by `createBuffers`, advancing the sample
     /// position. Panics if buffers were not created.
     pub fn pump(&self, double_buffer_index: i32) {
-        let cbs = *self.callbacks.borrow().as_ref().expect("pump: createBuffers was not called");
+        let cbs = self.callbacks.get();
+        assert!(!cbs.is_null(), "pump: createBuffers was not called");
+        // SAFETY: the host keeps its table alive while buffers exist
+        // (reading it is the point: a dangling table is caught here).
+        let cbs = unsafe { *cbs };
         let half = double_buffer_index as usize;
         debug_assert!(half < 2);
         if self.supports_time_info && self.host_supports_time_info.get() {
@@ -259,10 +280,13 @@ unsafe extern "system" fn query_interface(
     out: *mut *mut c_void,
 ) -> i32 {
     // SAFETY: `this` is a live fake object; `iid`/`out` follow COM rules.
-    let matches = unsafe { *iid == IID_IASIO || *iid == IID_IUNKNOWN };
+    let fake = unsafe { FakeDriver::from_raw(this) };
+    // SAFETY: `iid` is valid for reads per COM rules.
+    let iid = unsafe { *iid };
+    fake.asked.borrow_mut().push(iid);
+    let matches =
+        (fake.knows_iid && iid == IID_IASIO) || iid == IID_IUNKNOWN || fake.clsid == Some(iid);
     if matches {
-        // SAFETY: same object; handing out another reference.
-        let fake = unsafe { FakeDriver::from_raw(this) };
         fake.refcount.set(fake.refcount.get() + 1);
         // SAFETY: `out` is valid for writes per COM rules.
         unsafe {
@@ -490,12 +514,13 @@ unsafe extern "system" fn create_buffers(
         allocated.push(first);
         allocated.push(second);
     }
-    *fake.callbacks.borrow_mut() = Some(unsafe { *callbacks });
+    fake.callbacks.set(callbacks);
     *fake.buffers.borrow_mut() = allocated;
     fake.last_buffer_size.set(buffer_size);
 
     // Probe the host like a real driver does during createBuffers.
-    let cbs = *fake.callbacks.borrow().as_ref().unwrap();
+    // SAFETY: just given by the host, valid while buffers exist.
+    let cbs = unsafe { *fake.callbacks.get() };
     if let Some(msg) = cbs.asio_message {
         // SAFETY: null message/opt pointers are valid for these probes.
         fake.host_supports_time_info.set(
@@ -526,7 +551,7 @@ unsafe extern "system" fn dispose_buffers(this: *mut Iasio) -> i32 {
     // SAFETY: `this` is a live fake object.
     let fake = unsafe { FakeDriver::from_raw(this) };
     fake.buffers.borrow_mut().clear();
-    *fake.callbacks.borrow_mut() = None;
+    fake.callbacks.set(core::ptr::null());
     fake.dispose_count.set(fake.dispose_count.get() + 1);
     ASE_OK
 }
